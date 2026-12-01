@@ -15,7 +15,7 @@ import { dirname, join } from "node:path"
 // extras: the phone-side grant, the check-in triage, the vision whitelist,
 // extra_body.thinking, the max_tokens floor and the refresh_conflict heal.
 // Its own file so an upstream merge keeps only the wiring at the bottom.
-import { extendRaccoon, shapeOf } from "./extras.mjs"
+import { extendRaccoon, healConflict, isConflict, shapeOf } from "./extras.mjs"
 
 const PROVIDER_ID = "raccoon"
 const PROVIDER_NAME = "商汤小浣熊"
@@ -26,7 +26,12 @@ const authBase = () => (process.env.RACCOON_AUTH_API_BASE || `${mainOrigin()}/ap
 const llmBase = () => (process.env.RACCOON_LLM_BASE_URL || `${mainOrigin()}/api/web/llm/v2`).replace(/\/+$/, "")
 
 const EARLY_MS = 60 * 1000
-const LEAD_MS = 5 * 60 * 1000
+// A seat's token lives thirty days here (its exp is the one the vendor issued,
+// measured on a fresh sign-in), so a five-minute lead left exactly one renewal
+// window a month: a few minutes of a busy or unreachable vendor and the seat
+// had no second try. Thirty minutes gives that window the retries RENEW_RETRY
+// (host.js) needs without renewing any earlier than a day-in-thirty.
+const LEAD_MS = 30 * 60 * 1000
 const KEEP_RENEWED_MS = 60 * 1000
 const CATALOG_TTL_MS = 10 * 60 * 1000
 
@@ -256,7 +261,17 @@ async function callRefreshApi(refreshToken, expectedUid = "") {
   if (!res.ok) {
     const msg = vendorErrorText(payload, `HTTP ${res.status}`)
     const err = new Error(`商汤小浣熊刷新 Token 失败: ${msg}`)
-    if (res.status >= 400 && res.status < 500) err.signIn = "expired"
+    // The vendor answers a spent refresh token with
+    // 400 {"code":200822,"message":"refresh_conflict","details":"refresh token
+    // conflict or reused"} — and the wording read above is `details`, so the
+    // code has to travel on its own for the heal to recognise it.
+    if (Number(payload?.code) > 0) err.code = Number(payload.code)
+    // A 429 is the vendor's concurrency limiter (200103 limiter_request_error,
+    // "request exceed max time, retry after:0s"), not the credential's answer.
+    // magpie marks an account on "expired" and then skips it for good, so one
+    // busy moment used to cost a seat the rest of its thirty-day token. Any
+    // other 4xx is still the credential's own verdict.
+    if (res.status >= 400 && res.status < 500 && res.status !== 429) err.signIn = "expired"
     throw err
   }
   const data = payload?.data ?? {}
@@ -300,7 +315,20 @@ async function renewToken(a, save) {
   let r = renewing.get(key)
   if (!r) {
     r = (async () => {
-      const next = await callRefreshApi(a.refresh, a.uid)
+      let next
+      try {
+        next = await callRefreshApi(a.refresh, a.uid)
+      } catch (e) {
+        // A request renews through here on its 401 retry, never through the
+        // host's refresh hook, so the 200822 recovery has to live here too:
+        // otherwise the conflict was swallowed by the retry's catch and the
+        // seat was marked expired while the app held a live token.
+        if (!isConflict(e)) throw e
+        next = await healConflict(a, e, {
+          readDesktop: readDesktopAuth,
+          refreshOnce: (token) => callRefreshApi(token, a.uid ?? ""),
+        })
+      }
       renewed.set(key, { next, at: Date.now() })
       return next
     })().finally(() => renewing.delete(key))

@@ -184,6 +184,10 @@ export function liftMaxTokens(body, floor = MIN_OUTPUT_TOKENS) {
 // refresh token moved, refresh with the new one; if neither helped but the
 // old access token still has time on it, keep using it.
 export function isConflict(err) {
+  // the code as well as the wording: index.mjs reads the vendor's `details`
+  // ("refresh token conflict or reused"), which names neither 200822 nor
+  // refresh_conflict, so the message alone almost never matched
+  if (Number(err?.code) === 200822) return true
   const text = `${err?.message ?? err ?? ""}`
   return /refresh_conflict|200822/.test(text)
 }
@@ -207,8 +211,11 @@ export async function healConflict(auth, err, deps) {
   } catch {}
 
   // 1. the app holds a newer access token that is still good: use it, and
-  //    never touch the refresh endpoint (that is what just failed)
-  if (reread?.access && reread.access !== auth?.access && stillUsable(reread)) {
+  //    never touch the refresh endpoint (that is what just failed). Only for
+  //    the seat's own account: the app signs in to one account at a time, so
+  //    its token can belong to another one (#166).
+  const sameSeat = !(reread?.uid && auth?.uid) || String(reread.uid) === String(auth.uid)
+  if (sameSeat && reread?.access && reread.access !== auth?.access && stillUsable(reread)) {
     return {
       access: reread.access,
       refresh: reread.refresh || auth?.refresh || "",
@@ -220,7 +227,9 @@ export async function healConflict(auth, err, deps) {
   // 2. only the refresh token moved: refresh once with the new one
   if (reread?.refresh && reread.refresh !== auth?.refresh && typeof refreshOnce === "function") {
     try {
-      return await refreshOnce(reread.refresh)
+      // the seat's own account goes with it, so the refresh answers for the
+      // account the seat signed in with (index.mjs refuses another's token)
+      return await refreshOnce(reread.refresh, auth?.uid ?? "")
     } catch {}
   }
   // 3. neither helped, but the token on the seat still has time on it
@@ -254,7 +263,8 @@ export function makeRefreshOnce() {
     } catch {}
     if (!res.ok) {
       const err = new Error(`商汤小浣熊刷新 Token 失败: ${payload?.message ?? `HTTP ${res.status}`}`)
-      if (res.status >= 400 && res.status < 500) err.signIn = "expired"
+      // as in index.mjs: a 429 is the vendor's limiter, not the credential
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) err.signIn = "expired"
       throw err
     }
     const data = payload?.data ?? {}

@@ -215,7 +215,7 @@ it to an empty string to leave magpie's own alone.
 
 The one thing it does not change is the version it reports of itself:
 `packages/raccoon/package.json` is upstream's number with this fork's suffix
-(above) — `0.1.13-fork.1` as this is written — and the package is not renamed,
+(above) — `0.1.13-fork.2` as this is written — and the package is not renamed,
 so what a vendor sees is still upstream's own name.
 
 ## `raccoon`: what the app's request shape is
@@ -295,7 +295,9 @@ seat to that account and showed its credits (upstream #166). `callRefreshApi`
 now carries the uid the seat was signed in with (`expectedUid`) and refuses a
 different one — the stored credential is left exactly as it is, the seat is not
 marked expired (`signIn: "kept"`), and a later attempt can still answer its own
-account.
+account. The `200822` heal takes the same care: it adopts the app's token only
+when both sides name the same uid, and it passes the seat's uid on when it has
+to spend the refresh.
 
 **A check-in reads the credits list again after claiming.** The list is
 written behind the grant and lags a minute or three, so a read taken
@@ -304,6 +306,43 @@ falls back to the vendor's own grant flags in `setting_info` when the list is
 still behind, and counts a day once — a flag still present on the next call is
 not counted twice. Concurrent check-ins for one account share a single run
 (`checkinInFlight`).
+
+## `raccoon`: a busy vendor is not a dead sign-in
+
+A seat's access token here lives **thirty days** — the `expires` written at
+sign-in is the token's own `exp`, and the vendor issues it for a month. Against
+a token that long, `refreshLead` was five minutes: one window a month, and no
+second try if the vendor happened to be busy in it.
+
+It was, and the answer was taken as a verdict. `callRefreshApi` treated **any**
+4xx as `signIn: "expired"`, and the vendor's concurrency limiter answers
+`429 {"code":200103,"message":"limiter_request_error","details":"request
+exceed max time, retry after:0s"}` — a "ask again in a second". magpie reads
+`expired` as the credential's own answer and acts on it three ways at once:
+it writes `Lapsed` into `logins.json`, it sets `unrenewed.gone` so `renewal()`
+returns null for that token forever, and `pluginSignInsKept` skips a lapsed
+sign-in. A few seconds of load therefore cost a seat the remaining weeks of its
+token, with a manual sign-in as the only way back.
+
+- `429` no longer marks the seat. Every other 4xx still does: the vendor's own
+  `400 {"code":100002,"message":"params_invalid_error"}` is a dead refresh
+  token and stays `expired`. `makeRefreshOnce` in `extras.mjs` had the same
+  line and gets the same rule.
+- `LEAD_MS` is thirty minutes, so the window holds the retries the host's
+  `RENEW_RETRY` backoff needs.
+- The vendor's conflict answer names neither `200822` nor `refresh_conflict`
+  in the text the plugin reads — it reads `details`, which says "refresh token
+  conflict or reused". `callRefreshApi` now carries `err.code`, and `isConflict`
+  reads it, so the heal matches the answer the vendor actually sends.
+- The heal also runs **inside `renewToken`**, not only in the host's
+  `auth.refresh` hook. A request that gets a 401 renews through `currentAuth`
+  and never reaches that hook, so a `200822` there was swallowed by the
+  retry's bare `catch` and the seat was marked expired while the desktop app
+  held a live token.
+
+Still on the host side, and not fixable here: a renewal that marked a seat
+`expired` leaves `unrenewed.gone` set for that token even when a later
+`changeAuth` refuses the write because a newer sign-in landed meanwhile.
 
 ## `raccoon`: the day's points run out before the permanent ones
 
@@ -402,7 +441,7 @@ whole except for the split on top of it (`queryUsage`, `packages/raccoon/index.m
 - **`entitlement_info` answers 403 too**, so an unread plan is left unsaid
   rather than read as Free.
 
-Tested with `bun test packages/raccoon` (137 tests, 465 assertions, across four
+Tested with `bun test packages/raccoon` (147 tests, 557 assertions, across four
 files: the day's share and the permanent wallet from the vendor's own buckets,
 the wallet aside while the day pays and weighing once it does not, an empty
 wallet making no window, the old single-window reading for a reply without

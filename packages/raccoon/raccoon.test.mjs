@@ -166,6 +166,86 @@ test("refresh 400 params_invalid_error marks signIn expired and uses details", a
   expect(u.error).toContain("refresh token is invalid or expired")
 })
 
+test("refresh 429 limiter answer leaves signIn alone, so the seat is not marked expired", async () => {
+  startServer({
+    "POST /api/web/auth/v1/refresh": () =>
+      new Response(
+        JSON.stringify({
+          code: 200103,
+          message: "limiter_request_error",
+          details: "request exceed max time, retry after:0s",
+        }),
+        { status: 429, headers: { "content-type": "application/json" } },
+      ),
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const staleTok = fakeJwt({ iss: "74350b", exp: Math.floor(Date.now() / 1000) - 10 })
+  const u = await hooks.auth.usage(async () => ({
+    type: "oauth",
+    access: staleTok,
+    refresh: "rt-busy",
+    expires: Date.now() - 10_000,
+  }))
+  // a 429 says "ask again", not "sign in again": magpie marks an account on
+  // "expired" and then skips it for the rest of the token's life
+  expect(u.signIn).not.toBe("expired")
+  expect(u.error).toContain("request exceed max time")
+})
+
+test("a refresh_conflict on a request's 401 retry heals instead of signing the seat out", async () => {
+  tempDir = mkdtempSync(join(tmpdir(), "raccoon-test-"))
+  process.env.RACCOON_BOX_AGENT_CONFIG_DIR = tempDir
+  const staleTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) - 10 })
+  const appTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 7200 })
+  const appRef = "R-app-2"
+  // the desktop app already rotated the pair; the seat holds the spent one
+  writeFileSync(
+    join(tempDir, "auth.json"),
+    JSON.stringify({ access_token: appTok, refresh_token: appRef }),
+    "utf8",
+  )
+  let chatCalls = 0
+  const seen = []
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": async (req) => {
+      chatCalls += 1
+      seen.push(req.headers.get("authorization"))
+      if (chatCalls === 1) {
+        return Response.json({ code: 200003, message: "authorization_verify_error" }, { status: 401 })
+      }
+      return Response.json({ choices: [{ message: { content: "ok" } }], model: "sn-kimi-k3" })
+    },
+    "POST /api/web/auth/v1/refresh": () =>
+      Response.json(
+        { code: 200822, message: "refresh_conflict", details: "refresh token conflict or reused" },
+        { status: 400 },
+      ),
+  })
+  let stored = { type: "oauth", access: staleTok, refresh: "R-spent", expires: Date.now() - 10_000 }
+  const hooks = await RaccoonAuthPlugin({
+    client: {
+      auth: {
+        set: async ({ body }) => {
+          stored = body
+        },
+      },
+    },
+  })
+  const loaded = await hooks.auth.loader(async () => stored)
+  const res = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "sn-kimi-k3", messages: [{ role: "user", content: "hi" }] }),
+  })
+  expect(res.status).toBe(200)
+  expect(res.headers.get("x-magpie-sign-in")).toBe("renewed")
+  expect(seen[1]).toBe(`Bearer ${appTok}`)
+  expect(stored.access).toBe(appTok)
+  // the app's auth.json holds an IAM ticket, not a rotating pair, so the seat
+  // keeps the refresh token it signed in with
+  expect(stored.refresh).toBe("R-spent")
+})
+
 test("desktop sign-in is read-only and never writes or refreshes auth.json", async () => {
   tempDir = mkdtempSync(join(tmpdir(), "raccoon-test-"))
   process.env.RACCOON_BOX_AGENT_CONFIG_DIR = tempDir
