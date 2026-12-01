@@ -41,6 +41,7 @@ afterEach(() => {
   _internal.topBalance.clear()
   _internal.renewed.clear()
   _internal.renewing.clear()
+  _internal.notBefore.clear()
   _internal.popupGrantReported.clear()
   _internal.checkinInFlight.clear()
 })
@@ -190,6 +191,99 @@ test("refresh 429 limiter answer leaves signIn alone, so the seat is not marked 
   // "expired" and then skips it for the rest of the token's life
   expect(u.signIn).not.toBe("expired")
   expect(u.error).toContain("request exceed max time")
+})
+
+test("a limiter's retry after is read and honoured, not beaten every thirty seconds", async () => {
+  let hits = 0
+  startServer({
+    "POST /api/web/auth/v1/refresh": () => {
+      hits += 1
+      return new Response(
+        JSON.stringify({
+          code: 200103,
+          message: "limiter_request_error",
+          details: "request exceed max time, retry after:44s",
+        }),
+        { status: 429, headers: { "content-type": "application/json" } },
+      )
+    },
+  })
+  const seat = {
+    access: fakeJwt({ iss: "74350b", exp: Math.floor(Date.now() / 1000) - 10 }),
+    refresh: "rt-held",
+    expires: Date.now() - 10_000,
+  }
+  const first = await _internal.renewToken(seat, async () => {}).catch((e) => e)
+  expect(first.retryAfterMs).toBe(44_000)
+
+  // magpie asks again on its own 30s timer whatever the answer said. Asking
+  // again before the vendor said to cannot succeed — nothing about the token
+  // changed — and spends another slot of the same allowance to learn that.
+  const second = await _internal.renewToken(seat, async () => {}).catch((e) => e)
+  expect(hits).toBe(1)
+  expect(second.message).toContain("限流中")
+  expect(second.retryAfterMs).toBeGreaterThan(40_000)
+  expect(second.retryAfterMs).toBeLessThanOrEqual(44_000)
+
+  // and it is a wait, not a verdict: the seat was not marked expired either time
+  expect(first.signIn).toBeUndefined()
+  expect(second.signIn).toBeUndefined()
+})
+
+test("a retry after in the past is not remembered, so the next ask goes out", async () => {
+  let hits = 0
+  startServer({
+    "POST /api/web/auth/v1/refresh": () => {
+      hits += 1
+      return Response.json({
+        code: 0,
+        data: {
+          access_token: fakeJwt({ iss: "74350b", exp: Math.floor(Date.now() / 1000) + 3600 }),
+          refresh_token: "RT-NEXT",
+        },
+      })
+    },
+  })
+  const seat = { access: "sk-STALE", refresh: "rt-free", expires: Date.now() - 10_000 }
+  // a wait that already passed must not hold the seat back
+  _internal.notBefore.set("rt-free", Date.now() - 1)
+  const r = await _internal.renewToken(seat, async () => {})
+  expect(hits).toBe(1)
+  expect(r.refresh).toBe("RT-NEXT")
+  expect(_internal.notBefore.has("rt-free")).toBe(false)
+})
+
+test("a 401 whose renewal the limiter held is not reported as an expired sign-in", async () => {
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": () =>
+      new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401 }),
+    "POST /api/web/auth/v1/refresh": () =>
+      new Response(
+        JSON.stringify({
+          code: 200103,
+          message: "limiter_request_error",
+          details: "request exceed max time, retry after:44s",
+        }),
+        { status: 429, headers: { "content-type": "application/json" } },
+      ),
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const staleTok = fakeJwt({ iss: "74350b", exp: Math.floor(Date.now() / 1000) - 10 })
+  const loaded = await hooks.auth.loader(async () => ({
+    type: "oauth",
+    access: staleTok,
+    refresh: "rt-busy-401",
+    // not yet due, so only the request's own 401 sends it to the refresh
+    expires: Date.now() + 3600_000,
+  }))
+  const res = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    body: "{}",
+  })
+  // the request did fail, but the sign-in did not: magpie marks the seat on
+  // "expired" and then skips it for thirty days over a busy second
+  expect(res.status).toBe(401)
+  expect(res.headers.get("x-magpie-sign-in")).toBe("kept")
 })
 
 test("a refresh_conflict on a request's 401 retry heals instead of signing the seat out", async () => {

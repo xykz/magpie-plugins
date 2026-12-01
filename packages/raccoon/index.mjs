@@ -27,11 +27,15 @@ const llmBase = () => (process.env.RACCOON_LLM_BASE_URL || `${mainOrigin()}/api/
 
 const EARLY_MS = 60 * 1000
 // A seat's token lives thirty days here (its exp is the one the vendor issued,
-// measured on a fresh sign-in), so a five-minute lead left exactly one renewal
-// window a month: a few minutes of a busy or unreachable vendor and the seat
-// had no second try. Thirty minutes gives that window the retries RENEW_RETRY
-// (host.js) needs without renewing any earlier than a day-in-thirty.
-const LEAD_MS = 30 * 60 * 1000
+// measured on a fresh sign-in), so the lead is the whole renewal window: once
+// the token itself expires the refresh token goes with it, and nothing is left
+// to renew with. Thirty minutes was not enough — one container restart put
+// three seats inside the last ten minutes of their lives, the vendor's limiter
+// held the door for seven of them, and all three died at the counter.
+//
+// A day costs nothing (host.js clamps a lead at 24h) and buys the retries the
+// host's backoff needs: 30s apart, a day holds a few thousand.
+const LEAD_MS = 24 * 60 * 60 * 1000
 const KEEP_RENEWED_MS = 60 * 1000
 const CATALOG_TTL_MS = 10 * 60 * 1000
 
@@ -245,6 +249,22 @@ function readDesktopAuth() {
 
 const renewing = new Map()
 const renewed = new Map()
+// refresh token → when the limiter said it would answer again. Kept apart from
+// `renewed` on purpose: a 429 says nothing about the token, so it must not make
+// the seat look renewed, only postpone the question.
+const notBefore = new Map()
+
+// The vendor's limiter answers 429 with a wait in its `details`, as in
+// "request exceed max time, retry after:44s". Asking again before it says is
+// the one thing that cannot work: the answer is the limiter's, not the
+// credential's, so nothing about the token has changed to make the next try
+// land. It also spends another slot of the same allowance the answer came from.
+function retryAfterMs(payload) {
+  const said = `${payload?.details ?? ""} ${payload?.message ?? ""}`.match(/retry after:\s*(\d+)\s*s/i)
+  if (!said) return 0
+  // a ceiling, so a wild number cannot park the seat for the token's whole life
+  return Math.min(Number(said[1]) * 1000, 10 * 60 * 1000)
+}
 
 async function callRefreshApi(refreshToken, expectedUid = "") {
   const res = await fetch(`${authBase()}/refresh`, {
@@ -272,6 +292,9 @@ async function callRefreshApi(refreshToken, expectedUid = "") {
     // busy moment used to cost a seat the rest of its thirty-day token. Any
     // other 4xx is still the credential's own verdict.
     if (res.status >= 400 && res.status < 500 && res.status !== 429) err.signIn = "expired"
+    // A 429 is also the one answer about which nothing can be learned by
+    // asking again before it says so, so the wait travels with the error.
+    if (res.status === 429) err.retryAfterMs = retryAfterMs(payload)
     throw err
   }
   const data = payload?.data ?? {}
@@ -315,10 +338,25 @@ async function renewToken(a, save) {
   let r = renewing.get(key)
   if (!r) {
     r = (async () => {
+      // The limiter's own wait, before anything is sent. magpie asks again on
+      // its RENEW_RETRY (30s) whatever the answer said, and a seat due at the
+      // same time as three others cannot tell that its neighbours spent the
+      // allowance. Waiting here is the only place the vendor's number can be
+      // honoured: nothing about the token changed, so the answer would be the
+      // same and the request would cost another slot to learn it.
+      const held = notBefore.get(key)
+      if (held && Date.now() < held) {
+        const left = Math.ceil((held - Date.now()) / 1000)
+        const err = new Error(`商汤小浣熊刷新 Token: 限流中，${left} 秒后再试`)
+        err.retryAfterMs = held - Date.now()
+        throw err
+      }
       let next
       try {
         next = await callRefreshApi(a.refresh, a.uid)
+        notBefore.delete(key)
       } catch (e) {
+        if (e?.retryAfterMs > 0) notBefore.set(key, Date.now() + e.retryAfterMs)
         // A request renews through here on its 401 retry, never through the
         // host's refresh hook, so the 200822 recovery has to live here too:
         // otherwise the conflict was swallowed by the retry's catch and the
@@ -328,6 +366,7 @@ async function renewToken(a, save) {
           readDesktop: readDesktopAuth,
           refreshOnce: (token) => callRefreshApi(token, a.uid ?? ""),
         })
+        notBefore.delete(key)
       }
       renewed.set(key, { next, at: Date.now() })
       return next
@@ -1519,15 +1558,24 @@ const raccoonBase = async ({ client }) => {
             }
 
             let res = await sendOnce(a)
+            // What the retry says the sign-in is, when it says anything: a
+            // renewal the limiter held, a fetch that never landed, a timeout —
+            // none of those is the credential's own answer, and calling all of
+            // them "expired" is what cost a seat its whole thirty-day token. A
+            // 4xx the plugin did classify still travels as `signIn: "expired"`.
+            let renewalVerdict
             if (res.status === 401 && a.refresh && a.source !== "desktop") {
               try {
                 const retryAuth = await currentAuth(client, a, true)
                 a = retryAuth.a
                 didRenew = true
                 res = await sendOnce(a)
-              } catch {}
+              } catch (e) {
+                renewalVerdict = e?.signIn === "expired" ? "expired" : "kept"
+              }
             }
-            const signInState = res.status === 401 ? "expired" : didRenew && res.ok ? "renewed" : "kept"
+            const signInState =
+              renewalVerdict ?? (res.status === 401 ? "expired" : didRenew && res.ok ? "renewed" : "kept")
             return rewriteSseModel(res, requestedModel, signInState)
           },
         }
@@ -1668,4 +1716,6 @@ export const _internal = {
   desktopOnboardingSettled,
   renewed,
   renewing,
+  notBefore,
+  retryAfterMs,
 }

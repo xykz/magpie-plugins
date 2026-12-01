@@ -215,7 +215,7 @@ it to an empty string to leave magpie's own alone.
 
 The one thing it does not change is the version it reports of itself:
 `packages/raccoon/package.json` is upstream's number with this fork's suffix
-(above) — `0.1.13-fork.2` as this is written — and the package is not renamed,
+(above) — `0.1.13-fork.3` as this is written — and the package is not renamed,
 so what a vendor sees is still upstream's own name.
 
 ## `raccoon`: what the app's request shape is
@@ -328,8 +328,24 @@ token, with a manual sign-in as the only way back.
   `400 {"code":100002,"message":"params_invalid_error"}` is a dead refresh
   token and stays `expired`. `makeRefreshOnce` in `extras.mjs` had the same
   line and gets the same rule.
-- `LEAD_MS` is thirty minutes, so the window holds the retries the host's
-  `RENEW_RETRY` backoff needs.
+- `LEAD_MS` is a **day**, the most `host.js`'s `leadOf` allows. It is not
+  caution: the second log showed the refresh token dies with the access token
+  (all three 401s landed within a minute of their own `expires`), so the lead
+  *is* the whole renewal window. A container restarted an hour before three
+  seats expired, the limiter held the door for seven minutes, and all three
+  died at the counter — they had already passed the windows a thirty-minute
+  lead would have opened. A day costs nothing on a month-long token and holds
+  a few thousand of the host's 30s retries.
+- That log also showed the host asking again on its own `RENEW_RETRY` timer
+  whatever the vendor said, so the vendor's `retry after:44s` was beaten after
+  30. `retryAfterMs` reads it out of `details`, `renewToken` remembers it per
+  refresh token (`notBefore`), and an ask before it is due throws without
+  opening a socket. The wait is a wait and not a verdict: the seat is not
+  marked, and a 429 still carries no `signIn`.
+- A request's 401 retry no longer calls every failure `expired` either. It
+  reported `expired` whenever the retry exited through its `catch`, which
+  includes the limiter holding the renewal — the same conflation, one layer
+  down, and the same thirty-day cost.
 - The vendor's conflict answer names neither `200822` nor `refresh_conflict`
   in the text the plugin reads — it reads `details`, which says "refresh token
   conflict or reused". `callRefreshApi` now carries `err.code`, and `isConflict`
@@ -441,7 +457,7 @@ whole except for the split on top of it (`queryUsage`, `packages/raccoon/index.m
 - **`entitlement_info` answers 403 too**, so an unread plan is left unsaid
   rather than read as Free.
 
-Tested with `bun test packages/raccoon` (147 tests, 557 assertions, across four
+Tested with `bun test packages/raccoon` (150 tests, 568 assertions, across four
 files: the day's share and the permanent wallet from the vendor's own buckets,
 the wallet aside while the day pays and weighing once it does not, an empty
 wallet making no window, the old single-window reading for a reply without
