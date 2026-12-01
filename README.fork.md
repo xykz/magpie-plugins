@@ -857,13 +857,13 @@ own answers could replace (`supports_images` on the agent list). That is a
 change of its own, not this switch.
 
 Checked with `node --test packages/codearts/index.test.mjs` (218 tests, all
-passing) and `node --test packages/codearts/extras.test.mjs` (14 more, which
+passing) and `node --test packages/codearts/extras.test.mjs` (20 more, which
 open the switches, count the reads a listing costs, and look at what moves) —
 with the switch off, which is what a test's plugin gets, every assertion
 upstream wrote still holds: the `thinking` body, the signed header set, one
 `Chat-Id` per account, and the 400-retry that drops the thinking field.
 
-## `officeace`: a pair the catalog refused is not asked again
+## `officeace`: a catalog that failed is not asked again
 
 Upstream #1246 stopped a refused catalog from reading as a lost sign-in. What it
 did not change is how often the question is asked. magpie calls
@@ -878,24 +878,26 @@ account: **1500** `目录拉取失败，回退静态表` lines, **1447** CLAW
 catalog and one CLAW read per listing, twelve hours running, and the same pair
 refused every time.
 
-So a refusal is now remembered. `packages/codearts/extras.mjs` keeps one entry
-per account **and per Basic pair**:
+So a failure is now remembered. `packages/codearts/extras.mjs` keeps one entry
+per account **and per Basic pair**, and two ladders because the two failures are
+not the same thing:
 
-- The first refused read of a pair starts a **1-minute** cooldown. A second
-  refusal after that is 5 minutes, the third and later 30 minutes — the strikes
-  count up per pair, and only a read that answers clears them. A refusal more
-  than 30 minutes after the last one is a new episode and starts over at a
-  minute, so a pair refused once a week never climbs to the top step.
-- While the cooldown holds, `provider.models` answers straight from the card's
+- **A pair that was refused** (`401`/`403`) is answered by re-minting it, which
+  takes minutes: **1 minute**, then 5, then 30. Strikes count up per pair, and
+  only a read that answers clears them. A failure more than 30 minutes after the
+  last one is a new episode and starts over, so a pair refused once a week never
+  climbs to the top step.
+- **A vendor that did not answer** — a 5xx, a timeout, a reset — usually comes
+  back by itself, so its first wait is **30 seconds**, then 2 minutes, then 5.
+  Sharing one counter with the refusals would either send a flapping vendor to
+  half an hour or let a refused pair keep hammering the permission check.
+- While a cooldown holds, `provider.models` answers straight from the card's
   own table: no catalog read, no rates read, no CLAW read.
 - **A renewed pair is a different question**, so it is asked at once. The pair is
   part of the key (`oauth`'s `model_app_key:model_app_secret:maas_base_url`), so
   a new sign-in, a rotation, or the pair `officeAceChatFetch` heals on a 401
   reaches the catalog without waiting the cooldown out. That is the case the
-  cooldown must never delay: a pair that changed has not been refused yet.
-- **Only a 401/403 is a refusal.** A 5xx, a timeout or a DNS failure is the
-  vendor being briefly unwell — the caller's own retry is for that, and cooling
-  it would hide a recovery. Those listings still read the catalog every time.
+  cooldown must never delay: a pair that changed has not failed yet.
 - The answer says so too: a cooled listing carries `Symbol.for("magpie.fellBack")`,
   the same mark zcode and devin use, so magpie's card shows the table as the
   plugin's defaults rather than as the account's own list (`host.js:1867` —
@@ -903,15 +905,40 @@ per account **and per Basic pair**:
   this, a refused catalog came back as a plain table and the card could not tell
   it from a real one.
 
-The clock is a seam (`officeAceBase`'s `options.now`, as `codeartsBase` has
-had), so the tests move time instead of sleeping. Nothing else about the sign-in
-moved: `auth.refresh`, `auth.loader`, `officeAceChatFetch`, `usage` and `checkin`
-are upstream's, and a sign-in that really ended is still told by chat, usage and
-check-in answering 401 — the cooldown only ever covers the catalog read.
+**One read at a time.** Every listing that arrives while a read runs joins it
+(`oneCatalogRead`) instead of opening its own socket. This is not the cooldown:
+it covers the first burst, before anything has failed. Measured 2026-12-01,
+sixty-four listings of one account all gave up at the same instant, three and a
+half milliseconds apart, because all sixty-four had waited out the same timeout
+side by side. The notice and the strike belong to the read and not to each
+listing, so a burst that shared one failure says so once and counts one strike
+rather than eight.
 
-Checked with `node --test packages/codearts/extras.test.mjs`: the same pair
-listed twice reads the catalog once, a renewed pair reads it again at once, a
-clock past the wait reads once more, and a 503 is not remembered at all.
+**The read fits inside magpie's budget.** `OA_CATALOG_BUDGET_MS` is 15 s, spent
+across the catalog and the rates table (`withinBudget` gives each request what
+is left of it). magpie allows one provider's model list 20 s
+(`host.go`'s `pluginListWait`) and throws away an answer that came late —
+`host.js` writes `infos` only when the answer arrived in time (`!p.late`), so a
+catalog that spent 30 s per request answered nobody and was asked again on the
+next listing. The three requests this path can make now spend one budget
+between them, and a read that hangs gives up inside it (`options.budgetMs` is
+the seam the test uses to do that in milliseconds).
+
+The clock is a seam (`officeAceBase`'s `options.now`, as `codeartsBase` has
+had), so the tests move time instead of sleeping. The budget deliberately reads
+the wall clock, not that seam: a fake reading of it would time every request out
+at one second. Nothing else about the sign-in moved: `auth.refresh`,
+`auth.loader`, `officeAceChatFetch`, `usage` and `checkin` are upstream's, and a
+sign-in that really ended is still told by chat, usage and check-in answering
+401 — the cooldown only ever covers the catalog read.
+
+Checked with `node --test packages/codearts/extras.test.mjs` (20 tests): the
+same pair listed twice reads the catalog once, a renewed pair reads it again at
+once, a clock past the wait reads once more, a 503 is remembered on its own
+shorter ladder, eight listings that arrive together share one read, a burst that
+shared a failure says so once and counts one strike, and a read that never
+answers gives up inside the listing's budget and is remembered as a vendor that
+did not answer. A 400 naming the pair is still a refusal; a 500 is not.
 
 ## `codearts` and `officeace`: the total says what is left
 

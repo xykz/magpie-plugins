@@ -51,7 +51,7 @@ import path from "node:path"
 
 // The fork's own piece — the request-shape switch — in a file a merge of
 // upstream's index.mjs can leave alone. See extras.mjs.
-import { catalogCooldown, clearCatalogCooldown, extendCodeArts, extendOfficeAce, noteCatalogRefusal, shapeOn, wireOn } from "./extras.mjs"
+import { catalogCooldown, clearCatalogCooldown, extendCodeArts, extendOfficeAce, noteCatalogRefusal, noteCatalogUnwell, oneCatalogRead, shapeOn, unwellCooldown, wireOn } from "./extras.mjs"
 
 const PROVIDER = "codearts"
 const NPM = "@ai-sdk/openai-compatible" // chat completions
@@ -3919,6 +3919,24 @@ const OA_RATES_TTL_MS = 20 * 60 * 1000
 const OA_RATES_RETRY_MS = 400
 const OA_REFRESH_LEAD_MS = 10 * 60 * 1000
 const OA_TOKEN_TIMEOUT_MS = 30_000
+// The catalog path's whole budget. magpie gives one provider's model list 20 s
+// (host.go's pluginListWait) and drops what comes after that — `infos` is only
+// written when the answer arrived in time (host.js's `!p.late`), so a read that
+// outlives the budget is thrown away and asked for again on the next listing.
+// This path makes up to three requests in a row (the catalog, then the rates
+// table, which is tried twice when there is no table to keep), and 30 s each
+// meant the host had given up before the first one answered.
+const OA_CATALOG_BUDGET_MS = 15_000
+
+/**
+ * A request's timeout, inside what is left of `deadline`. This is what keeps
+ * the three reads of one listing under the host's budget: each one may not run
+ * past the whole, however the ones before it went.
+ */
+function withinBudget(deadline, fallback = OA_TOKEN_TIMEOUT_MS) {
+  if (!deadline) return AbortSignal.timeout(fallback)
+  return AbortSignal.timeout(Math.max(1_000, Math.min(fallback, deadline - Date.now())))
+}
 
 /**
  * The models shown before a sign-in, and while an account's rates table has
@@ -4149,14 +4167,14 @@ function signOfficeAceV11(urlStr, cred, method = "GET", body, dateOverride) {
 }
 
 /** One signed OfficeAce request; a network error is `status: 0` with its reason. */
-async function officeAceSigned(cred, urlStr, method = "GET", body, fetcher = fetch) {
+async function officeAceSigned(cred, urlStr, method = "GET", body, fetcher = fetch, deadline) {
   const headers = signOfficeAceV11(urlStr, cred, method, body)
   try {
     const res = await fetcher(urlStr, {
       method,
       headers,
       ...(body === undefined ? {} : { body }),
-      signal: AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS),
+      signal: withinBudget(deadline),
     })
     const text = await res.text().catch(() => "")
     return { ok: res.ok, status: res.status, text }
@@ -4174,7 +4192,7 @@ async function officeAceSigned(cred, urlStr, method = "GET", body, fetcher = fet
  * not opened MaaS answers without `model_auth_info`: that is not a failure,
  * it only means catalog/chat have nothing to use yet.
  */
-async function fetchOfficeAceMaasInfo(cred, fetcher = fetch) {
+async function fetchOfficeAceMaasInfo(cred, fetcher = fetch, deadline) {
   const url = `${OA_CLAW_BASE}${OA_PERMISSION_PATH}`
   const extra = { "content-type": "application/json" }
   const signed = await signRequestHuawei(
@@ -4184,7 +4202,7 @@ async function fetchOfficeAceMaasInfo(cred, fetcher = fetch) {
   signed.forEach((value, key) => {
     if (key !== "host") headers.set(key, value)
   })
-  const res = await fetcher(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS) })
+  const res = await fetcher(url, { method: "GET", headers, redirect: "error", signal: withinBudget(deadline) })
   if (!res.ok) throw new Error(`OfficeAce permission check failed: HTTP ${res.status}`)
   const body = await res.json().catch(() => null)
   const info = body?.subscription?.model_info
@@ -4199,11 +4217,11 @@ async function fetchOfficeAceMaasInfo(cred, fetcher = fetch) {
 /** The MaaS fields of one account, read at most once per process (best effort). */
 const oaMaasCache = new Map() // identity → { at, info }
 
-async function officeAceMaasInfo(cred, fetcher = fetch) {
+async function officeAceMaasInfo(cred, fetcher = fetch, deadline) {
   const identity = accountIdentityOf(cred).id || cred.session_id || cred.access_key_id
   const hit = oaMaasCache.get(identity)
   if (hit && Date.now() - hit.at < 6 * 60 * 60 * 1000) return hit.info
-  const info = await fetchOfficeAceMaasInfo(cred, fetcher).catch(() => null)
+  const info = await fetchOfficeAceMaasInfo(cred, fetcher, deadline).catch(() => null)
   if (info) oaMaasCache.set(identity, { at: Date.now(), info })
   return info
 }
@@ -4222,7 +4240,7 @@ const oaRatesCache = new Map() // identity → { at, map }
  * table would disable the whitelist downstream and put the uncallable ids back
  * in front of the user (measured defect, 2026-10-26).
  */
-async function fetchOfficeAceTokenRates(cred, fetcher = fetch) {
+async function fetchOfficeAceTokenRates(cred, fetcher = fetch, deadline) {
   const identity = accountIdentityOf(cred).id || cred.session_id || cred.access_key_id
   const hit = oaRatesCache.get(identity)
   if (hit && hit.map.size > 0 && Date.now() - hit.at < OA_RATES_TTL_MS) return hit.map
@@ -4238,7 +4256,7 @@ async function fetchOfficeAceTokenRates(cred, fetcher = fetch) {
   let map = new Map()
   for (let i = 0; i < tries && map.size === 0; i++) {
     if (i > 0) await new Promise((res) => setTimeout(res, OA_RATES_RETRY_MS))
-    map = await readOfficeAceTokenRates(cred, fetcher).catch(() => new Map())
+    map = await readOfficeAceTokenRates(cred, fetcher, deadline).catch(() => new Map())
   }
   if (map.size === 0) return keepStale()
   oaRatesCache.set(identity, { at: Date.now(), map })
@@ -4246,8 +4264,8 @@ async function fetchOfficeAceTokenRates(cred, fetcher = fetch) {
 }
 
 /** One read of the billable list; an unreadable answer is an empty table. */
-async function readOfficeAceTokenRates(cred, fetcher) {
-  const r = await officeAceSigned(cred, `${OA_SUBSCRIPTION_BASE}${OA_TOKEN_RATES_PATH}`, "GET", undefined, fetcher)
+async function readOfficeAceTokenRates(cred, fetcher, deadline) {
+  const r = await officeAceSigned(cred, `${OA_SUBSCRIPTION_BASE}${OA_TOKEN_RATES_PATH}`, "GET", undefined, fetcher, deadline)
   const map = new Map()
   if (!r.ok) return map
   let j
@@ -4268,15 +4286,22 @@ async function readOfficeAceTokenRates(cred, fetcher) {
 }
 
 /** `GET {maas}/v2/models`, names carrying the account's multiplier (`· x1.5`). */
-async function fetchOfficeAceCatalog(cred, fetcher = fetch) {
+async function fetchOfficeAceCatalog(cred, fetcher = fetch, deadline) {
   const r = await fetcher(`${officeAceMaasBase(cred)}${OA_MODELS_PATH}`, {
     headers: { Accept: "application/json", Authorization: basicAuthorization(cred) },
-    signal: AbortSignal.timeout(OA_TOKEN_TIMEOUT_MS),
+    signal: withinBudget(deadline),
   })
-  if (!r.ok) throw new Error(`OfficeAce catalog read failed: HTTP ${r.status}`)
+  if (!r.ok) {
+    // The body is where a gateway says *why* — `APIG.1009` is the pair being
+    // stale on a plain 400, which is a refusal and waits minutes, while a bare
+    // 400 is not one. Without it the caller could only go by the status.
+    const why = await r.text().catch(() => "")
+    const said = why.replace(/\s+/g, " ").trim().slice(0, 200)
+    throw new Error(`OfficeAce catalog read failed: HTTP ${r.status}${said ? ` (${said})` : ""}`)
+  }
   const body = await r.json().catch(() => null)
   const rows = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : []
-  const rates = await fetchOfficeAceTokenRates(cred, fetcher).catch(() => new Map())
+  const rates = await fetchOfficeAceTokenRates(cred, fetcher, deadline).catch(() => new Map())
   const out = []
   for (const row of rows) {
     const id = (typeof row === "string" ? row : typeof row?.id === "string" ? row.id : "").trim()
@@ -4770,9 +4795,9 @@ function recordKeyFor(provider, identity) {
 }
 
 /** Give the credential the MaaS fields OfficeAce needs (one read per account). */
-async function withOfficeAceMaas(cred, fetcher = fetch) {
+async function withOfficeAceMaas(cred, fetcher = fetch, deadline) {
   if (cred.model_app_key) return cred
-  const info = await officeAceMaasInfo(cred, fetcher).catch(() => null)
+  const info = await officeAceMaasInfo(cred, fetcher, deadline).catch(() => null)
   // An answer without a pair means "MaaS is not opened for this account": it is
   // not a reason to take a pair the credential already has away.
   if (!info?.model_app_key) return cred
@@ -4933,6 +4958,9 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
   const fetcher = typeof options?.fetch === "function" ? options.fetch : fetch
   // Test hook: the clock the catalog cooldown counts on.
   const now = typeof options?.now === "function" ? options.now : Date.now
+  // Test hook: the catalog path's budget, so a test can wait out a real timeout
+  // in milliseconds instead of fifteen seconds.
+  const budgetMs = Number.isFinite(options?.budgetMs) && options.budgetMs > 0 ? options.budgetMs : OA_CATALOG_BUDGET_MS
   const log = (message, level = "info") => {
     try {
       client?.app?.log?.({ service: "officeace", level, message })
@@ -4971,8 +4999,22 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
         const identity = accountIdentityOf(cred).id
         if (identity) noteProviderAccount(OFFICEACE_PROVIDER, identity)
 
+        // One listing, one budget. magpie allows this hook 20 s (host.go's
+        // `pluginListWait`) and throws away an answer that came late — `infos`
+        // is written only when it arrived in time (host.js's `!p.late`) — so a
+        // reading that outlives the budget answered nobody and is asked for
+        // again on the next listing. Everything below spends this one deadline:
+        // the MaaS heal that may come first, the catalog, and the rates table.
+        // The wall clock, not the cooldown's `now`: that one is a test seam for
+        // the waiting, and a fake reading of it would time every request out.
+        const deadline = Date.now() + budgetMs
+
         if (!cred.model_app_key) {
-          const healed = await withOfficeAceMaas(cred, fetcher)
+          // Bounded like the rest of the path: a permission check that hangs
+          // must not hold the listing past magpie's 20 s. Not cooled, though —
+          // it answers "MaaS is not opened for this account" as often as it
+          // fails, and the two are not told apart here.
+          const healed = await withOfficeAceMaas(cred, fetcher, deadline)
           if (healed.model_app_key) cred = healed
         }
         // The catalog and chat are behind the MaaS appKey; without it the
@@ -4981,13 +5023,13 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
 
         // The catalog as a set of model rows, or null when there is nothing
         // worth showing (no rows, no rates, no overlap with the known ids).
-        const liveFrom = async (c) => {
+        const liveFrom = async (c, deadline) => {
           const base = officeAceMaasBase(c)
-          const rows = await fetchOfficeAceCatalog(c, fetcher)
+          const rows = await fetchOfficeAceCatalog(c, fetcher, deadline)
           if (!rows.length) return null
           let rates = null
           try {
-            rates = await fetchOfficeAceTokenRates(c, fetcher)
+            rates = await fetchOfficeAceTokenRates(c, fetcher, deadline)
           } catch {
             rates = null
           }
@@ -5010,29 +5052,67 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
         }
 
         // This account's pair as the cooldown remembers it, and the table it
-        // answers with while the pair is still the refused one.
+        // answers with while the pair is still failing.
         const pair = oaBasicFingerprint(cred)
         const coolKey = identity || cred.access_key_id || cred.session_id
 
+        // One catalog read per account and pair, shared by every listing that
+        // asks while it runs. magpie reaches this hook for each row it draws,
+        // and those arrive side by side: sixty-four of them were measured
+        // giving up together on 2026-12-01, three and a half milliseconds
+        // apart, because each had waited out its own timeout. One socket, one
+        // answer, however many listings asked.
+        const readOnce = () => oneCatalogRead(coolKey, pair, async () => {
+          try {
+            const live = await liveFrom(cred, deadline)
+            clearCatalogCooldown(coolKey, pair)
+            return live
+          } catch (e) {
+            // Both the notice and the strike belong to the one read, not to
+            // each listing that joined it: eight listings that shared a failed
+            // read would otherwise count eight strikes and jump the ladder
+            // straight to its top step, and print the line eight times.
+            const said = String(e?.message ?? e)
+            const status = Number(/: HTTP (\d{3})/.exec(said)?.[1] ?? 0)
+            const refused = isOfficeAceBasicRejection(status, said)
+            // A vendor that answered and said no, and a vendor that did not
+            // answer at all, are remembered apart: the first is healed by
+            // re-minting the pair and takes minutes; the second usually comes
+            // back by itself, and 30 s is the first wait it earns. Both are
+            // remembered — a timeout is exactly as expensive to repeat as a
+            // 401, which is what the log showed: sixty-four timeouts in one
+            // instant, every listing asking again.
+            const wait = refused
+              ? noteCatalogRefusal(coolKey, pair, now())
+              : noteCatalogUnwell(coolKey, pair, now())
+            log(`目录拉取失败，回退静态表（不是登录失效）：${said}`, "warn")
+            log(
+              refused
+                ? `这对 MaaS 密钥被拒 —— ${Math.round(wait / 60000)} 分钟内不再读目录（${said}）`
+                : `厂商没有应答 —— ${Math.round(wait / 1000)} 秒内不再读目录（${said}）`,
+              "warn",
+            )
+            throw e
+          }
+        })
+
         try {
-          // A pair the catalog already refused, and not yet renewed, is not
-          // asked again on every listing: the card is drawn, re-listed and
-          // re-read far more often than the pair can change, and each ask was
-          // the catalog plus a rates read against the vendor (measured
-          // 2026-11-30: 1500 refused reads in 12 h, one account).
-          const cold = catalogCooldown(coolKey, pair, now())
-          if (cold) {
-            // Said once, when the refusal was recorded: saying it again on every
-            // listing is how one bad pair filled a log with 1500 identical lines.
-            // Said as fallen back: these are the provider's own table, not a
-            // list the vendor gave this account, and magpie's card should not
-            // present them as one.
+          // A pair that already failed, and is not yet renewed, is not asked
+          // again on every listing: the card is drawn, re-listed and re-read
+          // far more often than the pair can change, and each ask was the
+          // catalog plus a rates read against the vendor (measured 2026-11-30:
+          // 1500 refused reads in 12 h, one account). Said once, when the
+          // failure was recorded — saying it again on every listing is how one
+          // bad pair filled a log with 1500 identical lines. Said as fallen
+          // back too: these are the provider's own table, not a list the vendor
+          // gave this account, and magpie's card should not present them as one.
+          const cooled = catalogCooldown(coolKey, pair, now()) ?? unwellCooldown(coolKey, pair, now())
+          if (cooled) {
             return Object.defineProperty({ ...provider.models }, Symbol.for("magpie.fellBack"), { value: true, configurable: true })
           }
-          const live = await liveFrom(cred)
-          clearCatalogCooldown(coolKey, pair)
+          const live = await readOnce()
           return live ?? provider.models
-        } catch (e) {
+        } catch {
           // A catalog read is not a sign-in verdict. It carries the account's
           // MaaS Basic pair, and a 401/403 there says that pair is stale —
           // Huawei re-issues it at `client-permission-validate`, so a pair
@@ -5045,15 +5125,10 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
           // `provider.models` threw 370 times in a day while the same five
           // accounts served 666 chats at 200, and magpie's row said
           // 「登录已失效」 for all five.
-          log(`目录拉取失败，回退静态表（不是登录失效）：${e?.message ?? e}`, "warn")
-          // A refusal of the pair itself is remembered, so the next listings
-          // cost nothing until the pair changes or the cooldown runs out. Only
-          // a 401/403 is one: a 5xx or a timeout is the vendor being briefly
-          // unwell, which the caller's own retry is for.
-          if (isOfficeAceBasicRejection(Number(/: HTTP (\d{3})/.exec(String(e?.message ?? ""))?.[1] ?? 0), String(e?.message ?? ""))) {
-            const wait = noteCatalogRefusal(coolKey, pair, now())
-            log(`这对 MaaS 密钥被拒 —— ${Math.round(wait / 60000)} 分钟内不再读目录（${e?.message ?? e}）`, "warn")
-          }
+          //
+          // The read has already said so and counted it (see readOnce): all
+          // this listing does is hand back the table, so a burst that shared
+          // one failure does not say it once per listing.
           return Object.defineProperty({ ...provider.models }, Symbol.for("magpie.fellBack"), { value: true, configurable: true })
         }
       },

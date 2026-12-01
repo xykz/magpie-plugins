@@ -139,54 +139,116 @@ export function shapeOn(provider = "codearts") {
 // 2026-11-30/12-01 on one account: 1500 refused catalog reads and 1447 CLAW
 // permission checks in 12 hours, from a re-list loop and nothing else.
 //
-// So a refusal is remembered: with the same Basic pair still refused, the next
+// So a failure is remembered: with the same Basic pair still failing, the next
 // listings answer from the table they already have, without opening a socket.
-// The memory is keyed by account *and* by the pair that was refused, so a
-// renewed pair — a new sign-in, a rotation — reads the catalog at once rather
-// than waiting the cooldown out. Nothing else is remembered: a read that
-// answers clears the entry, and a refusal that is not a 401/403 (a 5xx, a
-// timeout) is not one — those are the vendor being briefly unwell, which is
-// what the caller's own retry is for.
-const OA_COOLDOWN_MS = [1 * 60 * 1000, 5 * 60 * 1000, 30 * 60 * 1000]
-// A refusal this long after the last one is a new episode, not a fourth strike:
-// a pair refused today and again next week starts over at a minute.
+// The memory is keyed by account *and* by the pair, so a renewed pair — a new
+// sign-in, a rotation — reads the catalog at once rather than waiting the
+// cooldown out. A read that answers clears the entry.
+//
+// Two ladders, because the two failures are not the same thing. A refused pair
+// (`401`/`403`) is answered by re-minting it, which takes a while: a minute,
+// five, thirty. A vendor that cannot be reached — a 5xx, a timeout, a reset —
+// usually comes back on its own, so its first wait is half a minute and the
+// ladder is shorter. Sharing one counter would either send the flapping vendor
+// to half an hour or let a refused pair keep hammering the permission check.
+const OA_REFUSED_MS = [1 * 60 * 1000, 5 * 60 * 1000, 30 * 60 * 1000]
+const OA_UNWELL_MS = [30 * 1000, 2 * 60 * 1000, 5 * 60 * 1000]
+// A failure this long after the last one is a new episode, not a fourth strike:
+// a pair refused today and again next week starts over at the first step.
 const OA_COOLDOWN_RESET_MS = 30 * 60 * 1000
-const oaCooldown = new Map() // identity + "\0" + pair → { until, strikes }
+const oaRefused = new Map() // identity + "\0" + pair → { until, strikes }
+const oaUnwell = new Map() // the same, for a vendor that did not answer
 
-/** The catalog's refusal of this account's pair, as the cooldown remembers it. */
+/**
+ * One step of a ladder, as `{ wait, strikes }`, given what the key had before.
+ * A record whose wait ran out long ago is a new episode and starts over.
+ */
+function step(ladder, before, now) {
+  const fresh = !before || now - before.until > OA_COOLDOWN_RESET_MS
+  const strikes = fresh ? 1 : before.strikes + 1
+  return { strikes, wait: ladder[Math.min(strikes, ladder.length) - 1] }
+}
+
+/**
+ * The catalog's refusal of this account's pair, as the cooldown remembers it.
+ * A record past its wait is no longer a cooldown, but it is still what tells
+ * the next refusal how many have come before it: deleting it here would start
+ * every pair over at the first step and the escalation would never happen.
+ */
 export function catalogCooldown(identity, pair, now = Date.now()) {
-  const hit = oaCooldown.get(`${identity ?? ""}\0${pair ?? ""}`)
-  // A record past its wait is no longer a cooldown, but it is still what tells
-  // the next refusal how many have come before it: deleting it here would start
-  // every pair over at a minute and the escalation would never happen.
+  return live(oaRefused, identity, pair, now)
+}
+
+/** The vendor's silence about this account's pair, as the cooldown remembers it. */
+export function unwellCooldown(identity, pair, now = Date.now()) {
+  return live(oaUnwell, identity, pair, now)
+}
+
+function live(book, identity, pair, now) {
+  const hit = book.get(`${identity ?? ""}\0${pair ?? ""}`)
   if (!hit || now >= hit.until) return null
   return hit
 }
 
 /** Remember a refusal of this pair: the cooldown grows with each one in a row. */
 export function noteCatalogRefusal(identity, pair, now = Date.now()) {
+  return note(oaRefused, OA_REFUSED_MS, identity, pair, now)
+}
+
+/** Remember a vendor that did not answer: its ladder is shorter and starts sooner. */
+export function noteCatalogUnwell(identity, pair, now = Date.now()) {
+  return note(oaUnwell, OA_UNWELL_MS, identity, pair, now)
+}
+
+function note(book, ladder, identity, pair, now) {
   const key = `${identity ?? ""}\0${pair ?? ""}`
-  const before = oaCooldown.get(key)
-  const fresh = !before || now - before.until > OA_COOLDOWN_RESET_MS
-  const strikes = fresh ? 1 : before.strikes + 1
-  const wait = OA_COOLDOWN_MS[Math.min(strikes, OA_COOLDOWN_MS.length) - 1]
-  oaCooldown.set(key, { until: now + wait, strikes })
+  const { strikes, wait } = step(ladder, book.get(key), now)
+  book.set(key, { until: now + wait, strikes })
   // An account's pairs are few, but a rotation adds one each time: drop the
   // ones that are long past rather than keep them for the process's life.
-  if (oaCooldown.size > 32) {
-    for (const [k, v] of oaCooldown) if (now - v.until > OA_COOLDOWN_RESET_MS) oaCooldown.delete(k)
+  if (book.size > 32) {
+    for (const [k, v] of book) if (now - v.until > OA_COOLDOWN_RESET_MS) book.delete(k)
   }
   return wait
 }
 
-/** A catalog that answered: whatever was refused for this account is not any more. */
+/** A catalog that answered: whatever was failing for this account is not any more. */
 export function clearCatalogCooldown(identity, pair) {
-  oaCooldown.delete(`${identity ?? ""}\0${pair ?? ""}`)
+  const key = `${identity ?? ""}\0${pair ?? ""}`
+  oaRefused.delete(key)
+  oaUnwell.delete(key)
+}
+
+// ── one read at a time ─────────────────────────────────────────────────────
+
+// magpie asks `provider.models` for every row it draws, and a card being drawn,
+// re-listed and re-read reaches the same hook dozens of times at once. Each of
+// those used to be its own socket: measured 2026-12-01, sixty-four listings of
+// one account all gave up at the same instant, three and a half milliseconds
+// apart, because all sixty-four had waited out the same timeout side by side.
+// One read per account and pair answers them all; the ones that arrive while it
+// runs join it rather than start their own.
+const oaReads = new Map() // identity + "\0" + pair → Promise
+
+/** `run` once for this key, shared by every caller until it settles. */
+export function oneCatalogRead(identity, pair, run) {
+  const key = `${identity ?? ""}\0${pair ?? ""}`
+  const had = oaReads.get(key)
+  if (had) return had
+  const p = Promise.resolve().then(run)
+  // Cleared on success and on failure alike: a failed read is not cached as a
+  // result, only shared while it runs.
+  const done = () => { if (oaReads.get(key) === p) oaReads.delete(key) }
+  p.then(done, done)
+  oaReads.set(key, p)
+  return p
 }
 
 /** Forget every account (tests, or a credential the process no longer holds). */
 export function forgetCatalogCooldowns() {
-  oaCooldown.clear()
+  oaRefused.clear()
+  oaUnwell.clear()
+  oaReads.clear()
 }
 
 // ── the wrap ───────────────────────────────────────────────────────────────

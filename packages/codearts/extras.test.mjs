@@ -9,7 +9,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { CodeArtsAuthPlugin, OfficeAceAuthPlugin, _internal as x, _officeace as oa } from "./index.mjs"
-import { OA_WIRE_OPTION, OA_WIRE_SWITCH, WIRE_OPTION, WIRE_SWITCH, catalogCooldown, clearCatalogCooldown, forgetCatalogCooldowns, noteCatalogRefusal, shapeOn, shapeReader, wireOn } from "./extras.mjs"
+import { OA_WIRE_OPTION, OA_WIRE_SWITCH, WIRE_OPTION, WIRE_SWITCH, catalogCooldown, clearCatalogCooldown, forgetCatalogCooldowns, noteCatalogRefusal, noteCatalogUnwell, oneCatalogRead, shapeOn, shapeReader, unwellCooldown, wireOn } from "./extras.mjs"
 
 // The switch is read at each request from a reader the wrap registers, so a
 // test that opens it has to put it back or the next one inherits it.
@@ -290,9 +290,14 @@ test("a renewed pair is read at once, and a clock past the wait reads again", as
   assert.equal(reads(), 3, "past the wait the pair is tried once more")
 })
 
-test("a vendor that is merely unwell is not remembered as a refusal", async () => {
-  // A 5xx or a timeout is the catalog being briefly unwell; the caller's own
-  // retry is for that, and cooling it would hide a recovery.
+test("a vendor that did not answer is cooled on a shorter ladder than a refusal", async () => {
+  // A 5xx or a timeout is the catalog being briefly unwell, and repeating the
+  // ask at once is exactly as expensive as repeating a 401: measured
+  // 2026-12-01, sixty-four listings of one account all timed out together and
+  // every one of them asked again on the next draw. So it is remembered — but
+  // on its own ladder, half a minute first, because a vendor that cannot be
+  // reached usually comes back by itself, while a refused pair waits on a
+  // re-mint that takes minutes.
   forgetCatalogCooldowns()
   const { record } = officeAceRecord("DOM4", "OLDK", "OLDS")
   const hits = []
@@ -301,14 +306,42 @@ test("a vendor that is merely unwell is not remembered as a refusal", async () =
     if (String(url).includes("/v2/models")) return new Response("late", { status: 503 })
     return Response.json({})
   }
-  const listed = async () => {
-    const client = { auth: { set: async () => {}, get: async () => record }, app: { log() {} } }
-    const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(true) }, { fetch: fetcher })
-    return plugin.provider.models({ models: { static_a: {} } }, { auth: record })
+  const reads = () => hits.filter((h) => h.includes("/v2/models")).length
+  const first = await drive({ on: true, record, fetcher, hits })
+  assert.deepEqual(Object.keys(first.models), ["static_a"])
+  assert.equal(first.models[Symbol.for("magpie.fellBack")], true, "the card says these are not the account's")
+  assert.equal(reads(), 1)
+
+  // the next listing inside the wait costs nothing
+  const second = await drive({ on: true, record, fetcher, hits })
+  assert.equal(second.models[Symbol.for("magpie.fellBack")], true)
+  assert.equal(reads(), 1, "the unwell vendor is not asked again yet")
+
+  // and a clock past that wait reads once more — the ladder is not a refusal's
+  const clock = () => 1_000_000
+  assert.equal(noteCatalogUnwell("K", "P", clock()), 30 * 1000, "half a minute first")
+  assert.equal(noteCatalogUnwell("K", "P", clock() + 30 * 1000), 2 * 60 * 1000)
+  assert.equal(noteCatalogUnwell("K", "P", clock() + 150 * 1000), 5 * 60 * 1000)
+  assert.equal(noteCatalogUnwell("K", "P", clock() + 450 * 1000), 5 * 60 * 1000, "and stays there")
+})
+
+test("a listing that answered leaves no cooldown behind", async () => {
+  // The two books are cleared together: a pair that answered is neither
+  // refused nor unwell, and the next listing must not read either as one.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM5", "GOODK", "GOODS")
+  const hits = []
+  const fetcher = async (url) => {
+    hits.push(String(url))
+    if (String(url).includes("/v2/models")) return Response.json([{ id: "static_a", name: "Static A" }])
+    if (String(url).includes("/v1/model-token-rates")) return Response.json([{ model_name: "static_a", cost_coefficient: 1 }])
+    return Response.json({})
   }
-  await listed()
-  await listed()
-  assert.equal(hits.filter((h) => h.includes("/v2/models")).length, 2, "each listing asks again")
+  const clock = () => 1_000_000
+  const first = await drive({ on: true, record, fetcher, hits, now: clock })
+  assert.equal(first.error, undefined)
+  assert.equal(catalogCooldown("DOM5", "GOODK:GOODS:", clock()), null)
+  assert.equal(unwellCooldown("DOM5", "GOODK:GOODS:", clock()), null)
 })
 
 test("each refusal in a row waits longer: a minute, five, then thirty", () => {
@@ -344,4 +377,149 @@ test("a wait that ran out is not a cooldown, and still counts the strikes", () =
   assert.equal(catalogCooldown("ACC2", "K:S:", at(61 * 1000)), null)
   // …and being asked again is the second strike, not the first
   assert.equal(noteCatalogRefusal("ACC2", "K:S:", at(61 * 1000)), 5 * 60 * 1000)
+})
+
+test("listings that arrive together share one catalog read", async () => {
+  // magpie reaches provider.models for every row it draws, and those arrive
+  // side by side: sixty-four of them were measured giving up together on
+  // 2026-12-01, three and a half milliseconds apart, because every one had
+  // opened its own socket and waited out its own timeout. The read is now
+  // shared, so the vendor is asked once for the whole burst.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM6", "SLOWK", "SLOWS")
+  const hits = []
+  let release
+  const gate = new Promise((res) => { release = res })
+  const fetcher = async (url) => {
+    hits.push(String(url))
+    if (String(url).includes("/v2/models")) {
+      await gate
+      return new Response("denied", { status: 401 })
+    }
+    return Response.json({})
+  }
+  const reads = () => hits.filter((h) => h.includes("/v2/models")).length
+
+  const listings = Array.from({ length: 8 }, () => drive({ on: true, record, fetcher, hits }))
+  // let the eight reach the shared read before it is allowed to answer
+  await new Promise((res) => setTimeout(res, 20))
+  assert.equal(reads(), 1, "eight listings, one catalog read")
+  release()
+  const done = await Promise.all(listings)
+  for (const d of done) {
+    assert.equal(d.error, undefined)
+    assert.equal(d.models[Symbol.for("magpie.fellBack")], true, "all eight were told the same fallback")
+  }
+  assert.equal(reads(), 1)
+})
+
+test("a shared read settles when it fails, so the next burst starts a new one", async () => {
+  // Sharing is not caching: a read that failed is only shared while it runs, so
+  // the next listing tries again instead of being handed the old failure.
+  forgetCatalogCooldowns()
+  let calls = 0
+  await assert.rejects(
+    () => oneCatalogRead("A", "B", () => { calls += 1; return Promise.reject(new Error("nope")) }),
+    /nope/,
+  )
+  const again = await oneCatalogRead("A", "B", () => { calls += 1; return Promise.resolve("ok") })
+  assert.equal(again, "ok")
+  assert.equal(calls, 2, "the failed read left nothing behind")
+})
+
+test("a burst that shared one failure says so once, and counts one strike", async () => {
+  // The notice and the strike belong to the read, not to the listing: eight
+  // listings sharing one refused read would otherwise count eight strikes
+  // (straight to the top of the ladder, half an hour) and print eight lines —
+  // which is how the log got 1500 of them in the first place.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM7", "BURSTK", "BURSTS")
+  const said = []
+  let release
+  const gate = new Promise((res) => { release = res })
+  const fetcher = async (url) => {
+    if (String(url).includes("/v2/models")) {
+      await gate
+      return new Response("denied", { status: 401 })
+    }
+    return Response.json({})
+  }
+  const one = async () => {
+    const client = { auth: { set: async () => {}, get: async () => record }, app: { log: (m) => said.push(m.message) } }
+    const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(true) }, { fetch: fetcher })
+    return plugin.provider.models({ models: { static_a: {} } }, { auth: record })
+  }
+  const listings = Array.from({ length: 8 }, one)
+  await new Promise((res) => setTimeout(res, 20))
+  release()
+  const done = await Promise.all(listings)
+  assert.equal(done.length, 8)
+  assert.equal(said.filter((m) => m.includes("目录拉取失败")).length, 1, "one line for the burst")
+  assert.equal(said.filter((m) => m.includes("被拒")).length, 1, "one strike, too")
+
+  // one strike, not eight: the wait is still the ladder's first step. The key
+  // is the account's own id when it has one and its access key id otherwise,
+  // which is what this record lands on (see `coolKey` in `models`).
+  const hit = catalogCooldown("AK", "BURSTK:BURSTS:", Date.now())
+  assert.equal(hit?.strikes, 1, "eight listings, one strike")
+})
+
+test("a catalog read that hangs gives up inside the listing's budget", async () => {
+  // magpie allows this hook 20 s and keeps no answer that came late, so a read
+  // that outlived the budget answered nobody and was asked again next listing.
+  // The whole path — the heal, the catalog, the rates table — now spends one
+  // deadline, and the request's own timeout is what is left of it.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM8", "HANGK", "HANGS")
+  const hits = []
+  const fetcher = async (url, init) => {
+    hits.push(String(url))
+    if (String(url).includes("/v2/models")) {
+      // never answers on its own: only the signal ends it
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")))
+      })
+    }
+    return Response.json({})
+  }
+  const client = { auth: { set: async () => {}, get: async () => record }, app: { log() {} } }
+  const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(true) }, { fetch: fetcher, budgetMs: 60 })
+  const started = Date.now()
+  const models = await plugin.provider.models({ models: { static_a: {} } }, { auth: record })
+  const spent = Date.now() - started
+  assert.equal(models[Symbol.for("magpie.fellBack")], true, "the table came back, not an error")
+  assert.ok(spent < 2_000, `gave up in ${spent} ms, not the 30 s the request used to allow`)
+  // and it is remembered as the vendor not answering, on the shorter ladder
+  const hit = unwellCooldown("AK", "HANGK:HANGS:", Date.now())
+  assert.ok(hit, "a timeout is remembered, not retried on every listing")
+})
+
+test("a 4xx that blames the pair is a refusal; a 5xx and a timeout are not", async () => {
+  // The two books have to stay apart: a refused pair is healed by re-minting it
+  // and waits minutes, a vendor that did not answer usually comes back by
+  // itself. An `APIG.1009` on a 400 names the pair just as a 401 does.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM9", "CLASSK", "CLASSS")
+  const withCatalog = (answer) => async (url) => {
+    if (String(url).includes("/v2/models")) return answer()
+    return Response.json({})
+  }
+  const reads = async (fetcher) => {
+    const hits = []
+    const wrapped = async (url) => { hits.push(String(url)); return fetcher(url) }
+    const client = { auth: { set: async () => {}, get: async () => record }, app: { log() {} } }
+    const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(true) }, { fetch: wrapped })
+    await plugin.provider.models({ models: { static_a: {} } }, { auth: record })
+    return hits.filter((h) => h.includes("/v2/models")).length
+  }
+
+  // 400 naming the pair: a refusal, so the second listing does not ask
+  await reads(withCatalog(() => new Response("APIG.1009 invalid app key", { status: 400 })))
+  assert.ok(catalogCooldown("AK", "CLASSK:CLASSS:", Date.now()), "APIG.1009 is a refusal")
+  forgetCatalogCooldowns()
+
+  // 500 on the same pair: not a refusal; the shorter ladder instead
+  await reads(withCatalog(() => new Response("boom", { status: 500 })))
+  assert.equal(catalogCooldown("AK", "CLASSK:CLASSS:", Date.now()), null, "a 5xx is not a refusal")
+  assert.ok(unwellCooldown("AK", "CLASSK:CLASSS:", Date.now()), "a 5xx is the vendor not answering")
 })
