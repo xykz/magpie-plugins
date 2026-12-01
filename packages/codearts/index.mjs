@@ -51,7 +51,7 @@ import path from "node:path"
 
 // The fork's own piece — the request-shape switch — in a file a merge of
 // upstream's index.mjs can leave alone. See extras.mjs.
-import { extendCodeArts, extendOfficeAce, shapeOn, wireOn } from "./extras.mjs"
+import { catalogCooldown, clearCatalogCooldown, extendCodeArts, extendOfficeAce, noteCatalogRefusal, shapeOn, wireOn } from "./extras.mjs"
 
 const PROVIDER = "codearts"
 const NPM = "@ai-sdk/openai-compatible" // chat completions
@@ -4931,6 +4931,8 @@ async function persistOfficeAceRecord(client, cred, prev) {
  */
 const officeAceBase = async ({ client } = {}, options = {}) => {
   const fetcher = typeof options?.fetch === "function" ? options.fetch : fetch
+  // Test hook: the clock the catalog cooldown counts on.
+  const now = typeof options?.now === "function" ? options.now : Date.now
   const log = (message, level = "info") => {
     try {
       client?.app?.log?.({ service: "officeace", level, message })
@@ -5007,41 +5009,52 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
           return live
         }
 
+        // This account's pair as the cooldown remembers it, and the table it
+        // answers with while the pair is still the refused one.
+        const pair = oaBasicFingerprint(cred)
+        const coolKey = identity || cred.access_key_id || cred.session_id
+
         try {
-          return (await liveFrom(cred)) ?? provider.models
+          // A pair the catalog already refused, and not yet renewed, is not
+          // asked again on every listing: the card is drawn, re-listed and
+          // re-read far more often than the pair can change, and each ask was
+          // the catalog plus a rates read against the vendor (measured
+          // 2026-11-30: 1500 refused reads in 12 h, one account).
+          const cold = catalogCooldown(coolKey, pair, now())
+          if (cold) {
+            // Said once, when the refusal was recorded: saying it again on every
+            // listing is how one bad pair filled a log with 1500 identical lines.
+            // Said as fallen back: these are the provider's own table, not a
+            // list the vendor gave this account, and magpie's card should not
+            // present them as one.
+            return Object.defineProperty({ ...provider.models }, Symbol.for("magpie.fellBack"), { value: true, configurable: true })
+          }
+          const live = await liveFrom(cred)
+          clearCatalogCooldown(coolKey, pair)
+          return live ?? provider.models
         } catch (e) {
-          log(`目录拉取失败，回退静态表：${e?.message ?? e}`, "warn")
-          const refused = /401|403|unauthorized|被拒/i.test(String(e?.message))
-          if (!refused) return provider.models
-          // Off: upstream's reading — the catalog was refused, so the sign-in is
-          // called dead and the card says so.
-          if (!shapeOn("officeace")) {
-            throw Object.assign(new Error("OfficeAce 登录已失效，请重新登录"), { signIn: "expired" })
+          // A catalog read is not a sign-in verdict. It carries the account's
+          // MaaS Basic pair, and a 401/403 there says that pair is stale —
+          // Huawei re-issues it at `client-permission-validate`, so a pair
+          // another client renewed is refused, `APIG.1009` — not that the
+          // sign-in ended. Chat heals the same pair by renewing once
+          // (officeAceChatFetch); a sign-in that really ended is told by chat,
+          // usage and check-in, which answer 401 / signIn "expired" of their
+          // own. Reading it as a sign-out here marked working accounts for
+          // sign-in again on every listing: measured 2026-11-16,
+          // `provider.models` threw 370 times in a day while the same five
+          // accounts served 666 chats at 200, and magpie's row said
+          // 「登录已失效」 for all five.
+          log(`目录拉取失败，回退静态表（不是登录失效）：${e?.message ?? e}`, "warn")
+          // A refusal of the pair itself is remembered, so the next listings
+          // cost nothing until the pair changes or the cooldown runs out. Only
+          // a 401/403 is one: a 5xx or a timeout is the vendor being briefly
+          // unwell, which the caller's own retry is for.
+          if (isOfficeAceBasicRejection(Number(/: HTTP (\d{3})/.exec(String(e?.message ?? ""))?.[1] ?? 0), String(e?.message ?? ""))) {
+            const wait = noteCatalogRefusal(coolKey, pair, now())
+            log(`这对 MaaS 密钥被拒 —— ${Math.round(wait / 60000)} 分钟内不再读目录（${e?.message ?? e}）`, "warn")
           }
-          // On: the client's reading. The catalog is signed with the MaaS Basic
-          // pair, which is a *derivative* of the sign-in — minted by the
-          // permission check and cached for hours — so a refused pair means the
-          // derivative went stale or was never minted, not that the account is
-          // signed out. Read a fresh pair, try the catalog once more, and
-          // otherwise stay on the static table with the account still signed in.
-          const fresh = await fetchOfficeAceMaasInfo(cred, fetcher).catch(() => null)
-          if (!fresh?.model_app_key) {
-            log("MaaS 密钥重读失败 —— 目录保持静态表，登录态不受影响", "warn")
-            return provider.models
-          }
-          const healed = { ...cred, ...fresh }
-          const cacheKey = accountIdentityOf(healed).id || healed.access_key_id
-          if (cacheKey) oaMaasCache.set(cacheKey, { at: Date.now(), info: fresh })
-          if (oaBasicFingerprint(fresh) === oaBasicFingerprint(cred)) {
-            log("重读的 MaaS 密钥与被拒的相同 —— 目录保持静态表", "warn")
-            return provider.models
-          }
-          try {
-            return (await liveFrom(healed)) ?? provider.models
-          } catch (again) {
-            log(`换过 MaaS 密钥后目录仍被拒：${again?.message ?? again}`, "warn")
-            return provider.models
-          }
+          return Object.defineProperty({ ...provider.models }, Symbol.for("magpie.fellBack"), { value: true, configurable: true })
         }
       },
     },
@@ -5236,10 +5249,10 @@ const officeAceBase = async ({ client } = {}, options = {}) => {
 }
 
 // extras: everything above is upstream's, unchanged; the wrapper puts this
-// provider's own switch on its card and registers how it is read (the two gates
-// inside are marked `shapeOn("officeace")` — the claim's signature in
-// signOfficeAceV11, and what a refused model catalog is taken to mean). See
-// extras.mjs.
+// provider's own switch on its card and registers how it is read (the one gate
+// inside is marked `shapeOn("officeace")` — the claim's signature in
+// signOfficeAceV11), and the catalog cooldown in extras.mjs remembers a pair
+// the catalog refused. See extras.mjs.
 export const OfficeAceAuthPlugin = async (args = {}, options = {}) => {
   const plugin = await officeAceBase(args, options)
   // read at each request, so a change reaches the plugin without a restart

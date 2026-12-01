@@ -9,13 +9,54 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { CodeArtsAuthPlugin, OfficeAceAuthPlugin, _internal as x, _officeace as oa } from "./index.mjs"
-import { OA_WIRE_OPTION, OA_WIRE_SWITCH, WIRE_OPTION, WIRE_SWITCH, shapeOn, shapeReader, wireOn } from "./extras.mjs"
+import { OA_WIRE_OPTION, OA_WIRE_SWITCH, WIRE_OPTION, WIRE_SWITCH, catalogCooldown, clearCatalogCooldown, forgetCatalogCooldowns, noteCatalogRefusal, shapeOn, shapeReader, wireOn } from "./extras.mjs"
 
 // The switch is read at each request from a reader the wrap registers, so a
 // test that opens it has to put it back or the next one inherits it.
 const shape = (on, provider = "codearts") => shapeReader(provider, () => on)
 const signOfficeAceV11 = (...args) => oa.signOfficeAceV11(...args)
-test.after(() => { shapeReader("codearts"); shapeReader("officeace") })
+// The catalog cooldown is a module-level memory keyed by account and pair: a
+// test that starts from a refused one clears it first.
+test.after(() => { shapeReader("codearts"); shapeReader("officeace"); forgetCatalogCooldowns() })
+
+const magpie = (on) => ({ option: (provider, key) => on && provider === "officeace" && key === OA_WIRE_SWITCH })
+
+/** An OfficeAce account record holding one Basic pair, as magpie stores it. */
+function officeAceRecord(domain, modelAppKey, modelAppSecret) {
+  const cred = {
+    access_key_id: "AK", secret_access_key: "SK", security_token: "ST",
+    expires_at: "2030-01-01T00:00:00Z", refresh_token: "h.e30.s",
+    code_verifier: "CV", dpop_private_key_jwk: { kty: "EC" }, session_id: "SESS",
+    model_app_key: modelAppKey, model_app_secret: modelAppSecret, domain_id: domain,
+    oauth_client: "codearts-agent",
+  }
+  const record = {
+    type: "oauth", refresh: cred.refresh_token,
+    access: JSON.stringify(oa.officeAceCredentialRecord(cred)),
+    expires: Date.now() + 3600e3, accountId: domain, uid: domain,
+  }
+  return { cred, record }
+}
+
+/** A fetcher whose catalog refuses the pair and whose every other host answers. */
+function refusingCatalog(hits = []) {
+  return async (url) => {
+    hits.push(String(url))
+    if (String(url).includes("/v2/models")) return new Response("denied", { status: 401 })
+    return Response.json({})
+  }
+}
+
+/** One listing of the OfficeAce card, with what the hook gave back or threw. */
+async function drive({ on, record, fetcher, hits = [], now }) {
+  const client = { auth: { set: async () => {}, get: async () => record }, app: { log() {} } }
+  const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(on) }, { fetch: fetcher, ...(now ? { now } : {}) })
+  try {
+    return { models: await plugin.provider.models({ models: { static_a: {} } }, { auth: record }), hits }
+  } catch (e) {
+    return { error: e, hits }
+  }
+}
 
 test("the switch is declared the way magpie draws an option", () => {
   const opt = WIRE_OPTION
@@ -179,79 +220,128 @@ test("the OfficeAce switch takes x-subscription-type off the claim's signature a
   }
 })
 
-test("a refused model catalog reads as a stale MaaS pair, not a dead sign-in", async () => {
+test("a refused catalog never says the sign-in ended, with the switch either way", async () => {
   // The catalog is signed with the MaaS Basic pair, which is derived from the
-  // sign-in rather than being it. With the switch on, a 401 there must not
-  // report the account as signed out: the pair is re-read once, the catalog is
-  // asked again, and the card stays signed in either way.
-  const payload = Buffer.from(JSON.stringify({ user_profile: JSON.stringify({ account_id: "DOM1" }) })).toString("base64url")
-  const cred = {
-    access_key_id: "AK", secret_access_key: "SK", security_token: "ST",
-    expires_at: "2030-01-01T00:00:00Z", refresh_token: `h.${payload}.s`,
-    code_verifier: "CV", dpop_private_key_jwk: { kty: "EC" }, session_id: "SESS",
-    model_app_key: "OLDK", model_app_secret: "OLDS", domain_id: "DOM1",
+  // sign-in rather than being it, so its 401 says the pair is stale — not that
+  // the account is signed out. Upstream learned this too (#1246): both shapes
+  // now answer the provider's own table with the card still signed in. What
+  // this fork adds is that the refused pair is remembered, below.
+  for (const on of [false, true]) {
+    forgetCatalogCooldowns()
+    const { record } = officeAceRecord("DOM1", "OLDK", "OLDS")
+    const { models, error } = await drive({ on, record, fetcher: refusingCatalog() })
+    assert.equal(error, undefined, `switch ${String(on)}`)
+    assert.deepEqual(Object.keys(models).sort(), ["static_a"], `switch ${String(on)}`)
+    assert.equal(models[Symbol.for("magpie.fellBack")], true, `switch ${String(on)}`)
   }
-  const record = {
-    type: "oauth", refresh: cred.refresh_token,
-    access: JSON.stringify(oa.officeAceCredentialRecord(cred)),
-    expires: Date.now() + 3600e3, accountId: "DOM1", uid: "DOM1",
-  }
-  const magpie = (on) => ({ option: (provider, key) => on && provider === "officeace" && key === OA_WIRE_SWITCH })
+})
 
-  /** The old pair is refused by the market host, a freshly minted one is not. */
-  const drive = async (on) => {
-    const hits = []
-    const fetcher = async (url) => {
-      const u = String(url)
-      hits.push(u.replace(/^https?:\/\//, "").split("?")[0])
-      if (u.includes("client-permission-validate")) {
-        return Response.json({ subscription: { model_info: {
-          model_auth_info: { model_app_key: "NEWK", model_app_secret: "NEWS" },
-          model_api_url_base: "https://maas.example",
-        } } })
-      }
-      if (u.includes("/v2/models")) {
-        if (u.startsWith("https://api.modelarts-maas.com")) return new Response("denied", { status: 401 })
-        return Response.json({ data: [{ id: "deepseek-v4.1-flash" }] })
-      }
-      if (u.includes("model-token-rates")) return Response.json({ models: [{ name: "deepseek-v4.1-flash", cost_coefficient: 1 }] })
-      return Response.json({})
-    }
+test("a pair the catalog refused is not asked again on the next listing", async () => {
+  // Measured 2026-11-30/12-01 on one account: 1500 refused catalog reads and
+  // 1447 CLAW permission checks in 12 hours, every one of them from a listing
+  // (the card, a re-list, a route), with the same pair refused each time.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM2", "OLDK", "OLDS")
+  const hits = []
+  const fetcher = refusingCatalog(hits)
+
+  const first = await drive({ on: true, record, fetcher, hits })
+  assert.deepEqual(Object.keys(first.models), ["static_a"])
+  assert.equal(hits.filter((h) => h.includes("/v2/models")).length, 1, "the catalog is read once")
+
+  // the same pair, listed again: nothing goes out
+  const second = await drive({ on: true, record, fetcher, hits })
+  assert.deepEqual(Object.keys(second.models), ["static_a"])
+  assert.equal(second.models[Symbol.for("magpie.fellBack")], true, "the card says these are not the account's")
+  assert.equal(hits.filter((h) => h.includes("/v2/models")).length, 1, "still one catalog read")
+  assert.equal(hits.filter((h) => h.includes("client-permission-validate")).length, 0, "and no CLAW read")
+})
+
+test("a renewed pair is read at once, and a clock past the wait reads again", async () => {
+  forgetCatalogCooldowns()
+  let clock = 1_000_000
+  const now = () => clock
+  const hits = []
+  const fetcher = async (url) => {
+    hits.push(String(url))
+    if (String(url).includes("/v2/models")) return new Response("denied", { status: 401 })
+    return Response.json({})
+  }
+  const listed = async (record) => {
     const client = { auth: { set: async () => {}, get: async () => record }, app: { log() {} } }
-    const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(on) }, { fetch: fetcher })
-    try {
-      return { rows: Object.keys(await plugin.provider.models({ models: { static_a: {} } }, { auth: record })), hits }
-    } catch (e) {
-      return { error: e, hits }
-    }
+    const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(true) }, { fetch: fetcher, now })
+    return plugin.provider.models({ models: { static_a: {} } }, { auth: record })
   }
 
-  // off is upstream's reading: a refused catalog means the sign-in is dead
-  const off = await drive(false)
-  assert.equal(off.error?.signIn, "expired")
-  assert.match(off.error.message, /登录已失效/)
+  const stale = officeAceRecord("DOM3", "OLDK", "OLDS")
+  await listed(stale.record)
+  const reads = () => hits.filter((h) => h.includes("/v2/models")).length
+  assert.equal(reads(), 1)
+  await listed(stale.record)
+  assert.equal(reads(), 1, "the cooled pair is not read again")
 
-  // on is the client's: the pair is re-read, the catalog answers, nobody is
-  // signed out, and the account's own model list survives
-  const on = await drive(true)
-  assert.equal(on.error, undefined)
-  assert.deepEqual(on.rows, ["deepseek-v4.1-flash"])
-  assert.ok(on.hits.some((h) => h.includes("client-permission-validate")), "the pair is re-read")
-  assert.equal(on.hits.filter((h) => h.includes("/v2/models")).length, 2, "the catalog is asked twice")
+  // another sign-in minted a new pair: that is a different question, asked at once
+  await listed(officeAceRecord("DOM3", "NEWK", "NEWS").record)
+  assert.equal(reads(), 2, "a new pair is read without waiting")
 
-  // and when the re-read yields nothing, the static table stands rather than a
-  // sign-out
-  const refusing = await OfficeAceAuthPlugin(
-    {
-      client: { auth: { set: async () => {}, get: async () => record }, app: { log() {} } },
-      magpie: magpie(true),
-    },
-    { fetch: async (url) => (String(url).includes("client-permission-validate")
-      ? new Response("nope", { status: 401 })
-      : new Response("denied", { status: 401 })) },
-  )
-  assert.deepEqual(
-    Object.keys(await refusing.provider.models({ models: { static_a: {} } }, { auth: record })),
-    ["static_a"],
-  )
+  // and the clock alone brings the old pair back to the vendor after the wait
+  clock += 4 * 60 * 1000
+  await listed(stale.record)
+  assert.equal(reads(), 3, "past the wait the pair is tried once more")
+})
+
+test("a vendor that is merely unwell is not remembered as a refusal", async () => {
+  // A 5xx or a timeout is the catalog being briefly unwell; the caller's own
+  // retry is for that, and cooling it would hide a recovery.
+  forgetCatalogCooldowns()
+  const { record } = officeAceRecord("DOM4", "OLDK", "OLDS")
+  const hits = []
+  const fetcher = async (url) => {
+    hits.push(String(url))
+    if (String(url).includes("/v2/models")) return new Response("late", { status: 503 })
+    return Response.json({})
+  }
+  const listed = async () => {
+    const client = { auth: { set: async () => {}, get: async () => record }, app: { log() {} } }
+    const plugin = await OfficeAceAuthPlugin({ client, magpie: magpie(true) }, { fetch: fetcher })
+    return plugin.provider.models({ models: { static_a: {} } }, { auth: record })
+  }
+  await listed()
+  await listed()
+  assert.equal(hits.filter((h) => h.includes("/v2/models")).length, 2, "each listing asks again")
+})
+
+test("each refusal in a row waits longer: a minute, five, then thirty", () => {
+  // The escalation is the point: one refusal at a listing is a blip, a pair
+  // refused all afternoon is not going to answer on the next draw. Counted per
+  // pair, and a pair that answers starts over.
+  forgetCatalogCooldowns()
+  const at = (ms) => 1_000_000 + ms
+  assert.equal(noteCatalogRefusal("ACC", "K:S:", at(0)), 60 * 1000)
+  assert.equal(noteCatalogRefusal("ACC", "K:S:", at(60 * 1000)), 5 * 60 * 1000)
+  assert.equal(noteCatalogRefusal("ACC", "K:S:", at(6 * 60 * 1000)), 30 * 60 * 1000)
+  assert.equal(noteCatalogRefusal("ACC", "K:S:", at(36 * 60 * 1000)), 30 * 60 * 1000, "and stays there")
+
+  // a different pair of the same account is its own count
+  assert.equal(noteCatalogRefusal("ACC", "N:S:", at(36 * 60 * 1000)), 60 * 1000)
+
+  // a pair that answered is forgotten, whatever it had counted before
+  clearCatalogCooldown("ACC", "K:S:")
+  assert.equal(noteCatalogRefusal("ACC", "K:S:", at(40 * 60 * 1000)), 60 * 1000)
+
+  // and a refusal long after the last episode is a new one, not a fourth strike
+  assert.equal(noteCatalogRefusal("ACC", "X:S:", at(0)), 60 * 1000)
+  assert.equal(noteCatalogRefusal("ACC", "X:S:", at(90 * 60 * 1000)), 60 * 1000)
+})
+
+test("a wait that ran out is not a cooldown, and still counts the strikes", () => {
+  forgetCatalogCooldowns()
+  const at = (ms) => 1_000_000 + ms
+  noteCatalogRefusal("ACC2", "K:S:", at(0))
+  // inside the minute: cold, and the listing is answered locally
+  assert.ok(catalogCooldown("ACC2", "K:S:", at(30 * 1000)))
+  // past it: no cooldown, so the catalog is asked again…
+  assert.equal(catalogCooldown("ACC2", "K:S:", at(61 * 1000)), null)
+  // …and being asked again is the second strike, not the first
+  assert.equal(noteCatalogRefusal("ACC2", "K:S:", at(61 * 1000)), 5 * 60 * 1000)
 })

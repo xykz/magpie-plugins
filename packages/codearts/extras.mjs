@@ -130,6 +130,65 @@ export function shapeOn(provider = "codearts") {
   }
 }
 
+// ── the catalog cooldown ───────────────────────────────────────────────────
+
+// A refused model catalog is not a sign-in verdict (upstream's #1246), but the
+// reading itself is still wasted work: magpie asks `provider.models` on every
+// listing — the card, a provider re-list, the routes a chat picks by — and each
+// answer costs the catalog plus a rates read, both against the vendor. Measured
+// 2026-11-30/12-01 on one account: 1500 refused catalog reads and 1447 CLAW
+// permission checks in 12 hours, from a re-list loop and nothing else.
+//
+// So a refusal is remembered: with the same Basic pair still refused, the next
+// listings answer from the table they already have, without opening a socket.
+// The memory is keyed by account *and* by the pair that was refused, so a
+// renewed pair — a new sign-in, a rotation — reads the catalog at once rather
+// than waiting the cooldown out. Nothing else is remembered: a read that
+// answers clears the entry, and a refusal that is not a 401/403 (a 5xx, a
+// timeout) is not one — those are the vendor being briefly unwell, which is
+// what the caller's own retry is for.
+const OA_COOLDOWN_MS = [1 * 60 * 1000, 5 * 60 * 1000, 30 * 60 * 1000]
+// A refusal this long after the last one is a new episode, not a fourth strike:
+// a pair refused today and again next week starts over at a minute.
+const OA_COOLDOWN_RESET_MS = 30 * 60 * 1000
+const oaCooldown = new Map() // identity + "\0" + pair → { until, strikes }
+
+/** The catalog's refusal of this account's pair, as the cooldown remembers it. */
+export function catalogCooldown(identity, pair, now = Date.now()) {
+  const hit = oaCooldown.get(`${identity ?? ""}\0${pair ?? ""}`)
+  // A record past its wait is no longer a cooldown, but it is still what tells
+  // the next refusal how many have come before it: deleting it here would start
+  // every pair over at a minute and the escalation would never happen.
+  if (!hit || now >= hit.until) return null
+  return hit
+}
+
+/** Remember a refusal of this pair: the cooldown grows with each one in a row. */
+export function noteCatalogRefusal(identity, pair, now = Date.now()) {
+  const key = `${identity ?? ""}\0${pair ?? ""}`
+  const before = oaCooldown.get(key)
+  const fresh = !before || now - before.until > OA_COOLDOWN_RESET_MS
+  const strikes = fresh ? 1 : before.strikes + 1
+  const wait = OA_COOLDOWN_MS[Math.min(strikes, OA_COOLDOWN_MS.length) - 1]
+  oaCooldown.set(key, { until: now + wait, strikes })
+  // An account's pairs are few, but a rotation adds one each time: drop the
+  // ones that are long past rather than keep them for the process's life.
+  if (oaCooldown.size > 32) {
+    for (const [k, v] of oaCooldown) if (now - v.until > OA_COOLDOWN_RESET_MS) oaCooldown.delete(k)
+  }
+  return wait
+}
+
+/** A catalog that answered: whatever was refused for this account is not any more. */
+export function clearCatalogCooldown(identity, pair) {
+  oaCooldown.delete(`${identity ?? ""}\0${pair ?? ""}`)
+}
+
+/** Forget every account (tests, or a credential the process no longer holds). */
+export function forgetCatalogCooldowns() {
+  oaCooldown.clear()
+}
+
 // ── the wrap ───────────────────────────────────────────────────────────────
 
 // An accessor on auth (CodeArts' `methods`: it answers what is on this machine,

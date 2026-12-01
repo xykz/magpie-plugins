@@ -749,9 +749,8 @@ switch says. The signer takes both as arguments (`omitContentHash`,
 ## `officeace`: the claim signs one header fewer
 
 `officeace` is the second provider of the `codearts` package, with a card and a
-switch of its own — `request_shape_officeace_1_8_1`. It changes two things: the
-daily claim stops signing `x-subscription-type`, and a refused model catalog
-stops meaning "signed out".
+switch of its own — `request_shape_officeace_1_8_1`. The switch does one thing:
+the daily claim stops signing `x-subscription-type`.
 
 The client signs that header on reads and not on the claim. `GET
 /v1/subscription` goes out as
@@ -766,28 +765,21 @@ the path (`/v1/subscription/bonus/claim`), the method, the empty body, and
 reading the answer's `bonus_skus` for the points. Reads keep the header in both
 shapes.
 
-**The second change is about a message, not a request.** Upstream's
-`provider.models` hook reads a 401 from the model catalog as a dead sign-in and
-throws `signIn: "expired"`, so the card says *登录已失效，请重新登录* the moment it
-first draws the model list — right after signing in, which is when it is least
-likely to be true.
+**The second reading is now upstream's too, so this fork keeps only what it
+adds.** Upstream's `provider.models` hook used to read a 401 from the model
+catalog as a dead sign-in and throw `signIn: "expired"`, so the card said
+*登录已失效，请重新登录* the moment it first drew the model list — right after
+signing in, which is when it is least likely to be true. That catalog is not
+authenticated with the sign-in: it carries `Basic base64(appKey:appSecret)`, a
+pair **derived** from the sign-in by the permission check and cached for six
+hours, so a refusal means the derived material went stale or was never minted.
+Upstream accepted this in #1246 (`codearts` 0.3.26) and this fork took it with
+the merge; the heal-by-re-reading-the-pair path the fork used to carry is gone
+with it, because upstream's answer — log it, hand back the card's own table —
+is the better one.
 
-That catalog is not authenticated with the sign-in. It carries
-`Basic base64(appKey:appSecret)`, a pair **derived** from the sign-in by the
-permission check and cached for six hours. A pair that was refused means the
-derived material went stale or was never minted; the account itself is still
-signed in. Upstream has no way back from that, because the healing path only
-runs when the pair is *absent* — a stale one is trusted as it stands.
-
-With the switch on, a refused catalog is read that way: re-read the pair once
-(past the cache), ask the catalog again, and if it is still refused stay on the
-static table with the account signed in. Nothing about the sign-in, the
-refresh, or the account record changes. Off is upstream's behaviour
-byte-for-byte, including the throw.
-
-It is two gates — one in `signOfficeAceV11`, one in the models hook, both
-`shapeOn("officeace")` — plus the `return extendOfficeAce(` at the bottom and
-the import.
+It is now **one gate** — `signOfficeAceV11`'s, `shapeOn("officeace")` — plus
+the `return extendOfficeAce(` at the bottom and the import.
 
 **The two switches do not reach each other.** `WIRE_SWITCHES` names the
 provider each key belongs to, because magpie asks `option(provider, key)` and
@@ -809,12 +801,62 @@ ends in `-vl` — which the plugin's README says plainly is a guess the vendor's
 own answers could replace (`supports_images` on the agent list). That is a
 change of its own, not this switch.
 
-Checked with `node --test packages/codearts/index.test.mjs` (216 tests, all
-passing) and `node --test packages/codearts/extras.test.mjs` (9 more, which open
-the switches and look at what moves) — with the switch off, which is what a
-test's plugin gets, every assertion upstream wrote still holds: the `thinking`
-body, the signed header set, one `Chat-Id` per account, and the 400-retry that
-drops the thinking field.
+Checked with `node --test packages/codearts/index.test.mjs` (218 tests, all
+passing) and `node --test packages/codearts/extras.test.mjs` (14 more, which
+open the switches, count the reads a listing costs, and look at what moves) —
+with the switch off, which is what a test's plugin gets, every assertion
+upstream wrote still holds: the `thinking` body, the signed header set, one
+`Chat-Id` per account, and the 400-retry that drops the thinking field.
+
+## `officeace`: a pair the catalog refused is not asked again
+
+Upstream #1246 stopped a refused catalog from reading as a lost sign-in. What it
+did not change is how often the question is asked. magpie calls
+`provider.models` on every listing — the card, a provider re-list, a migrate, the
+routes a chat picks by — and each call re-reads the catalog and the rates table.
+When the pair is refused, every one of those calls costs two round trips to the
+vendor and produces the same "no".
+
+Measured on `runtime.log` from 2026-11-30T14:54Z to 2026-12-01T03:01Z, one
+account: **1500** `目录拉取失败，回退静态表` lines, **1447** CLAW
+`client-permission-validate` calls, **405** failed pair re-reads — one refused
+catalog and one CLAW read per listing, twelve hours running, and the same pair
+refused every time.
+
+So a refusal is now remembered. `packages/codearts/extras.mjs` keeps one entry
+per account **and per Basic pair**:
+
+- The first refused read of a pair starts a **1-minute** cooldown. A second
+  refusal after that is 5 minutes, the third and later 30 minutes — the strikes
+  count up per pair, and only a read that answers clears them. A refusal more
+  than 30 minutes after the last one is a new episode and starts over at a
+  minute, so a pair refused once a week never climbs to the top step.
+- While the cooldown holds, `provider.models` answers straight from the card's
+  own table: no catalog read, no rates read, no CLAW read.
+- **A renewed pair is a different question**, so it is asked at once. The pair is
+  part of the key (`oauth`'s `model_app_key:model_app_secret:maas_base_url`), so
+  a new sign-in, a rotation, or the pair `officeAceChatFetch` heals on a 401
+  reaches the catalog without waiting the cooldown out. That is the case the
+  cooldown must never delay: a pair that changed has not been refused yet.
+- **Only a 401/403 is a refusal.** A 5xx, a timeout or a DNS failure is the
+  vendor being briefly unwell — the caller's own retry is for that, and cooling
+  it would hide a recovery. Those listings still read the catalog every time.
+- The answer says so too: a cooled listing carries `Symbol.for("magpie.fellBack")`,
+  the same mark zcode and devin use, so magpie's card shows the table as the
+  plugin's defaults rather than as the account's own list (`host.js:1867` —
+  `out.fellBack = ... || next?.[Symbol.for("magpie.fellBack")] === true`). Before
+  this, a refused catalog came back as a plain table and the card could not tell
+  it from a real one.
+
+The clock is a seam (`officeAceBase`'s `options.now`, as `codeartsBase` has
+had), so the tests move time instead of sleeping. Nothing else about the sign-in
+moved: `auth.refresh`, `auth.loader`, `officeAceChatFetch`, `usage` and `checkin`
+are upstream's, and a sign-in that really ended is still told by chat, usage and
+check-in answering 401 — the cooldown only ever covers the catalog read.
+
+Checked with `node --test packages/codearts/extras.test.mjs`: the same pair
+listed twice reads the catalog once, a renewed pair reads it again at once, a
+clock past the wait reads once more, and a 503 is not remembered at all.
 
 ## `codearts` and `officeace`: the total says what is left
 
