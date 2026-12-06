@@ -60,7 +60,7 @@ nothing restarts.
 | `raccoon` | `request_shape_desktop_1_1_5` — *Send as the Raccoon desktop app 1.1.5* | chats go out in the app's shape |
 | `loomy` | `request_shape_client_0_9_39` — *Send as the Loomy client 0.9.39* | chats go out in the client's shape |
 | `codearts` | `request_shape_ide_0_2_9` — *Send as the CodeArts IDE 0.2.9 agent* | chats go out in the IDE agent kernel's shape, and the check-in names the desktop client's channel |
-| `officeace` | `request_shape_officeace_1_8_1` — *Sign the daily claim the way OfficeAce 1.8.1 does* | the claim stops signing `x-subscription-type`, and a refused model catalog stops reading as a dead sign-in |
+| `officeace` | `request_shape_officeace_1_8_1` — *Sign the daily claim the way OfficeAce 1.8.1 does* | the claim stops signing `x-subscription-type`; a refused catalog is remembered rather than re-asked |
 | `trae` | `request_shape_client_0_1_69` — *Send as the TRAE SOLO CN client 0.1.69* | chats go out in the client's shape |
 
 The switches cover the *request's shape* and nothing else: headers, the body's
@@ -76,6 +76,14 @@ MaaS pair went stale. Both are conclusions about an answer that already came
 back, so putting the choice behind the switch is not hiding a fact — the
 section below says exactly what moves. The sections below say for each plugin
 where the line is.
+
+One thing in `codearts`' chats is **not** behind the switch, because it is not a
+choice of shape: the `user-agent`. Huaweicloud's WAF refuses `magpie/<version>`
+with `403 TM.00000001` 网络繁忙, so every chat carries the agent kernel's own
+(`ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4`) whether the switch is on or
+off — upstream learned this in 0.3.32 and this fork has it from the merge. The
+same merge stopped that `403`, and every other `403`, from reading as a lost
+sign-in; the section on `codearts` says which ones still do.
 
 **In OpenCode** there are no switches, so each plugin reads its shape from
 what OpenCode does have: `raccoon` and `loomy` keep the vendor client's shape
@@ -801,6 +809,42 @@ plugin's own routes to the same account, not the kernel's, so they keep
 switch says. The signer takes both as arguments (`omitContentHash`,
 `omitContentType`), and only the chat transport passes the switch's answer.
 
+**The `user-agent` is not one of the eight, and it is not behind the switch
+either.** Upstream 0.3.32 (e7062b3d) found that Huaweicloud's WAF answers
+`user-agent: magpie/<version>` with `403 {"error_code":"TM.00000001","error_msg":
+"网络繁忙，请稍后重试"}`, while no UA, `curl/…` and `codearts-agent/26.9.902` all
+pass — `magpie provider test` passed too, because that path sends no UA at all.
+The plugin now sets the agent kernel's own UA on every chat:
+
+```js
+headers.set("lang", "en")
+headers.set("user-agent", CHAT_USER_AGENT)   // ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4
+```
+
+It sits outside the `shapeOn()` block on purpose: the WAF refuses the *prefix*,
+which has nothing to do with which shape the request asks for. The UA is not
+part of the signed set, so upstream sets it after signing. The IDE's own
+`plugin-version: 0.2.9` headers stay as they are — those are the extension's
+claim, the UA is the JS stack's, and the two are read off different things.
+
+Until this merge the fork had no UA of its own at all, so every chat went out as
+`magpie/<version>` from `internal/gateway/gateway.go`'s
+`req.Header.Set("User-Agent", userAgentFor(p, ua))` — a plugin account is
+`Account != nil`, so `PassesUserAgent()` is false and `userAgentFor` answers
+`magpie/` + `Version` — carried through `pluginFetch` and `host.js` untouched.
+That is why CodeArts chats could come back 403 while `provider test` said the
+account was fine.
+
+**A `403` is not a verdict on the sign-in unless the body says so.** `0.3.32`
+also taught the plugin that `TM.00000001` is the WAF talking, not the account:
+`gatewayRefusedResponse` answers it as `503` with `X-Magpie-Sign-In: kept`, so
+magpie keeps the account instead of marking it 登录已失效. Upstream `0.3.30` did
+the same for `InferHub.ModelArts.81011.403` — a content refusal becomes a
+`content_filter` `400`, and the group moves on to its next member rather than
+resting the account. The fork had neither before the merge, and its
+`withSignInMark` marked *every* `401`/`403` expired.
+
+
 ## `officeace`: the claim signs one header fewer
 
 `officeace` is the second provider of the `codearts` package, with a card and a
@@ -828,13 +872,26 @@ signing in, which is when it is least likely to be true. That catalog is not
 authenticated with the sign-in: it carries `Basic base64(appKey:appSecret)`, a
 pair **derived** from the sign-in by the permission check and cached for six
 hours, so a refusal means the derived material went stale or was never minted.
-Upstream accepted this in #1246 (`codearts` 0.3.26) and this fork took it with
-the merge; the heal-by-re-reading-the-pair path the fork used to carry is gone
-with it, because upstream's answer — log it, hand back the card's own table —
-is the better one.
+Upstream accepted this in #1246 (`codearts` 0.3.26) and the 0.3.33 merge took
+it: log it, hand back the card's own table, keep the sign-in. That is now the
+*floor*, and `officeace`'s switch only decides how often the question is asked
+— the next section.
 
-It is now **one gate** — `signOfficeAceV11`'s, `shapeOn("officeace")` — plus
-the `return extendOfficeAce(` at the bottom and the import.
+**The heal the fork used to carry is still here, upstream's own.** A pair that
+was never minted is still minted before the catalog is given up on
+(`withOfficeAceMaas` at `packages/codearts/index.mjs:5622` in the model list,
+`:5826` in the sign-in loader), and a chat that is refused renews and retries
+once (`officeAceChatFetch`, `:5236`). The catalog's half is not the switch and
+never was — `model_app_key` absent means "never minted", so mint it, which is
+what upstream says too. What the fork no longer does is treat a *stale* pair as
+worth a second CLAW round trip on every listing — that is the cooldown.
+
+**One gate, and it is only about the claim.** `signOfficeAceV11` reads
+`shapeOn("officeace")` once, at `packages/codearts/index.mjs:4682` — the claim
+drops `x-subscription-type` — plus the `return extendOfficeAce(` at `:5944` and
+the import. The model list's gate is *gone*, because the cooldown replaced it:
+the fork's catalog answer is the same whether the switch is on or off, so there
+is nothing there left to ask.
 
 **The two switches do not reach each other.** `WIRE_SWITCHES` names the
 provider each key belongs to, because magpie asks `option(provider, key)` and
@@ -851,12 +908,17 @@ upstream's.
 What the switch does not carry: the model list's capabilities, the credit
 windows, the check-in, the renewal. Those are readings of what the vendor
 says, not shapes of the request. In particular `packages/codearts/index.mjs`
-reads no multimodal field at all — a model is taken as text-only unless its id
-ends in `-vl` — which the plugin's README says plainly is a guess the vendor's
-own answers could replace (`supports_images` on the agent list). That is a
-change of its own, not this switch.
+declares images only for the five ids measured to take them (`MULTIMODAL` at
+`:382`, `isMultimodal` at `:389`) and every other model as text-only
+(`TEXT_ONLY` at `:381`, `image: false` said out loud rather than left out,
+which magpie reads as unknown) — the kernel's own `multimodalModels` list,
+measured 2026-11-23. The `-vl` ids are left out of that row on purpose
+(`parseModelInfo`, `:2776`: they are vision-only and refused a plain chat).
+That is a change of its own, not this switch — upstream 0.3.25 brought the
+five, and `packages/codearts/README.md` says which of them were measured
+(`:172`, `:381`).
 
-Checked with `node --test packages/codearts/index.test.mjs` (218 tests, all
+Checked with `node --test packages/codearts/index.test.mjs` (244 tests, all
 passing) and `node --test packages/codearts/extras.test.mjs` (20 more, which
 open the switches, count the reads a listing costs, and look at what moves) —
 with the switch off, which is what a test's plugin gets, every assertion
@@ -943,15 +1005,26 @@ did not answer. A 400 naming the pair is still a refusal; a 500 is not.
 ## `codearts` and `officeace`: the total says what is left
 
 Both providers report one window that routing reads — this package's `总积分`
-and OfficeAce's `总积分 · 剩 N`, every bucket beside them `aside` — and neither
-said a balance, so magpie had nothing to order an account of one provider by
-once the shares tied. `raccoon` has said one since the day's split
+and OfficeAce's, which carries the same name — every bucket beside them `aside`
+— and neither said a balance, so magpie had nothing to order an account of one
+provider by once the shares tied. `raccoon` has said one since the day's split
 (`balance` on both readings of `每日积分`), and magpie reads it in `byLeft`:
 seats in one provider's one unit go by what they have left, most first.
 
 The two windows now carry it (`creditWindow` and the aggregate in
 `fetchOfficeAceUsage`, both in `packages/codearts/index.mjs`). Nothing else
 changes: the share, the amounts, the display and the aside marks are upstream's.
+
+One thing upstream moved underneath this since the fork first wrote it down:
+OfficeAce's windows used to be named after their reading — `总积分 · 剩 3800`
+— and 0.3.29 stopped that (`OA_TOTAL_WINDOW` at `:4941`, `nameOfficeAceBuckets`
+at `:4951`), because magpie keys windows by name and the all-accounts strip
+adds one name across accounts: a name carrying an amount made two accounts look
+like two different windows. The name is now fixed and the amount lives in
+`display`, where this fork's `balance` sits beside it. Buckets that share a name
+(each day's 每日签到有礼, two months of one plan) are told apart by their Beijing
+expiry date (`· YYYY-MM-DD 到期`), then by their place in the vendor's list
+(`#2`, `#3`).
 
 - **A balance of 0 is left out**, as raccoon leaves it out. `Allowance.Left`
   takes the *least* balance among a model's windows, and `allowanceOf` reads a
@@ -980,7 +1053,7 @@ soonest" is the routing's job, not a window field's: under Smart the first key
 is `Seat.Soon`, which `Allowance.Renewal` fills from `runsOutAt` when it comes
 before the reset, and both windows already name it.
 
-Checked with `node --test packages/codearts/index.test.mjs` (216 tests: the
+Checked with `node --test packages/codearts/index.test.mjs` (244 tests: the
 package total with a balance, a spent one without, and an OfficeAce account
 whose every bucket expired still carrying `used: 100` and no balance).
 
@@ -1098,7 +1171,7 @@ base 是 fork 改动落地时上游的那个版本，不是 `packages/*/package.
 | `raccoon` | `request_shape_desktop_1_1_5` — *Send as the Raccoon desktop app 1.1.5* | 按桌面端的形状发 |
 | `loomy` | `request_shape_client_0_9_39` — *Send as the Loomy client 0.9.39* | 按客户端的形状发 |
 | `codearts` | `request_shape_ide_0_2_9` — *Send as the CodeArts IDE 0.2.9 agent* | 按 IDE 里那个 agent 内核的形状发，签到频道也用桌面端的 |
-| `officeace` | `request_shape_officeace_1_8_1` — *Sign the daily claim the way OfficeAce 1.8.1 does* | 每日领取不再签名 `x-subscription-type`，目录被拒不再当成登出 |
+| `officeace` | `request_shape_officeace_1_8_1` — *Sign the daily claim the way OfficeAce 1.8.1 does* | 每日领取不再签名 `x-subscription-type`；目录被拒记下来，不再一次次重问 |
 | `trae` | `request_shape_client_0_1_69` — *Send as the TRAE SOLO CN client 0.1.69* | 按客户端的形状发 |
 
 开关只管**请求的形状**：请求头、请求体的改写、流的包装。插件从厂商读回来的
@@ -1470,13 +1543,45 @@ magpie 把选项的 label 截到 60 字符、description 截到 300（`host.js` 
   opengw 领免费额度、并发队列查询——那是插件自己账号的路径，不是内核的，所以
   它们无论开关如何都照旧带 `x-sdk-content-sha256`、照旧签 `content-type`、
   用上游的签名。签名函数把这两件事做成参数（`omitContentHash`、
-  `omitContentType`），只有聊天这条传输把开关的答案传进去。开关不管：模型列表的能力声明、积分窗口、签到、续期——那些是
-  读厂商说了什么，不是请求的形状。特别地，`packages/codearts/index.mjs` 根本
-  不读任何模态字段，除 id 以 `-vl` 结尾的以外一律当纯文本，这一点包的 README
-  已经写明是猜的、可以用厂商自己的答复（agent 列表的 `supports_images`）替掉；
-  那是另一件事，不在这个开关下面。验证：`node --test
-  packages/codearts/index.test.mjs`（216 条全绿）与 `node --test
-  packages/codearts/extras.test.mjs`（另有 9 条，专门打开开关看哪些东西动了）
+  `omitContentType`），只有聊天这条传输把开关的答案传进去。
+
+  **`user-agent` 不在上面这八处里，也不在开关后面。** 上游 0.3.32
+  （e7062b3d）查出来：华为云的 WAF 对 `user-agent: magpie/<version>` 直接回
+  `403 {"error_code":"TM.00000001","error_msg":"网络繁忙，请稍后重试"}`，而不发
+  UA、`curl/…`、`codearts-agent/26.9.902` 都过得去——`magpie provider test` 也
+  过得去，因为那条路根本不发 UA。所以现在每一笔对话都带 agent 内核自己的 UA：
+
+  ```js
+  headers.set("lang", "en")
+  headers.set("user-agent", CHAT_USER_AGENT)   // ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4
+  ```
+
+  它刻意放在 `shapeOn()` 块**外面**：WAF 拒的是那个**前缀**，跟这笔请求要走哪种
+  形状毫无关系。UA 不在签名集合里，所以上游把它放在签名之后设。IDE 自己那组
+  `plugin-version: 0.2.9` 之类的身份头保持原样——那是扩展的自称，UA 是 JS 栈的
+  自称，两者读的不是同一件东西。合并之前本 fork 一个 UA 都没有，于是每一笔对话
+  都是以 `magpie/<version>` 发出去的（`internal/gateway/gateway.go` 的
+  `req.Header.Set("User-Agent", userAgentFor(p, ua))`：插件账号 `Account != nil`，
+  `PassesUserAgent()` 为假，`userAgentFor` 返回 `magpie/` + `Version`），再经
+  `pluginFetch` 与 `host.js` 原样带到插件里——这就是为什么 `provider test` 说账号
+  好好的、CodeArts 那边却回 403。
+
+  **`403` 不等于登录态没了，除非回执自己这么说。** 同一个 0.3.32 还教会插件：
+  `TM.00000001` 是 WAF 在说话，不是账号。`gatewayRefusedResponse` 把它答成
+  `503` 加 `X-Magpie-Sign-In: kept`，magpie 因此留着账号而不是标成「登录已失效」。
+  上游 0.3.30 对 `InferHub.ModelArts.81011.403` 做了同样的事——内容审核被拒变成
+  `content_filter` 的 `400`，组里换下一个成员，不是让账号休息。这两条本 fork 在
+  合并前都没有，它的 `withSignInMark` 把**每一个** `401`/`403` 都标成 expired。
+
+  开关不管：模型列表的能力声明、积分窗口、签到、续期——那些是读厂商说了什么，
+  不是请求的形状。特别地，`packages/codearts/index.mjs` 只对实测收图的五个 id
+  声明图片（`MULTIMODAL` 在 `:382`、`isMultimodal` 在 `:389`），其余一律当纯文本
+  （`TEXT_ONLY` 在 `:381`，`image: false` 明写而不是省略，省略 magpie 会读成
+  「未知」）——那是内核自己的 `multimodalModels` 清单，2026-11-23 实测。`-vl`
+  的 id 刻意不进那一行（`parseModelInfo`，`:2776`：它们只收图，发普通对话会被
+  拒）。这是上游 0.3.25 带进来的，不在这个开关下面。验证：`node --test
+  packages/codearts/index.test.mjs`（244 条全绿）与 `node --test
+  packages/codearts/extras.test.mjs`（另有 20 条，专门打开开关看哪些东西动了）
   —— 测试里拿到的插件没有 `magpie`，开关即关闭，上游写下的每条断言照样成立：
   `thinking` 请求体、签名头集合、一个账号一个 `Chat-Id`、以及那条在 400 时把
   thinking 字段删掉的重试。
@@ -1498,17 +1603,23 @@ magpie 把选项的 label 截到 60 字符、description 截到 300（`host.js` 
   `Basic base64(appKey:appSecret)`，一对由登录态经权限校验**派生**出来、缓存
   六小时的密钥。这对密钥被拒，说明派生物过期或根本没换到，账号本身还登着。
   上游没有回头的路，因为自愈那条路只在密钥**缺失**时才走，陈旧的就当好的用。
-  开关打开后，目录被拒按这个理解处理：绕过缓存重读一次密钥、再问一次目录，
-  还被拒就停在静态表、账号继续登着。登录、续期、账号记录一概不动。关闭时是
-  上游的行为，逐字节，包括那句 throw。它是两处 `shapeOn("officeace")` 门
-  （一处在 `signOfficeAceV11`、一处在 models 钩子）、底部一句
-  `return extendOfficeAce(`、一处 import。
+  上游 #1246（`codearts` 0.3.26）接受了这个读法，0.3.33 合并把它带了进来：
+  记一条日志、把卡片自己的表交回去、登录态留着。这现在是**底线**，开关只管
+  「这个问题问得多勤」——见下一节。自愈那条路本身还在，而且是上游自己的：
+  从没换到的密钥仍会重铸一次（`withOfficeAceMaas`，`packages/codearts/index.mjs:5622`
+  在模型列表里、`:5826` 在登录态 loader 里），聊天被拒则续期重试一次
+  （`officeAceChatFetch`，`:5236`）。本 fork 不再做的是：把**陈旧**的密钥当成
+  值得在每次列目录时重跑一遍 CLAW——那是冷却的事。它现在只比上游多**一处**门：
+  `signOfficeAceV11` 里 `shapeOn("officeace")`（`:4682`，领取不签
+  `x-subscription-type`），加上底部一句 `return extendOfficeAce(`（`:5944`）和
+  一处 import。models 钩子那道门已经**没了**，因为冷却取代了它：开关开还是关，
+  本 fork 对目录给出的是同一个答复。
   **两个开关互不影响**：`WIRE_SWITCHES` 里每一项都写明自己属于哪个提供商，
   因为 magpie 是按 `option(provider, key)` 问的、而两张卡片在同一个包里——
   不绑提供商的列表会让任意一张卡片的开关打开另一张的请求；`shapeOn()` 也
   按提供商分键。
 - **`codearts` 与 `officeace` 的总积分带上剩余额**：两家各只有一个窗口参与
-  路由——本包的 `总积分` 与 OfficeAce 的 `总积分 · 剩 N`，其余桶全是 `aside`
+  路由——本包的 `总积分` 与 OfficeAce 的（同名），其余桶全是 `aside`
   明细——而这两个窗口原先都不带 `balance`，所以份额打平时 magpie 手里没有
   任何东西可以把同一个 provider 的两个账号排出先后。`raccoon` 自日积分拆分
   起就带（`每日积分` 的两种读法都带），magpie 在 `byLeft` 里读它：同一个
@@ -1516,6 +1627,13 @@ magpie 把选项的 label 截到 60 字符、description 截到 300（`host.js` 
   两个窗口现在都带上了（`creditWindow` 与 `fetchOfficeAceUsage` 里的汇总，
   都在 `packages/codearts/index.mjs`）。其余一概不动：份额、金额、`display`、
   `aside` 标记全是上游的。
+  一件上游在本 fork 写下这段之后才改的事：OfficeAce 的窗口名原先是跟着读数走的
+  （`总积分 · 剩 3800`），0.3.29 把它改掉了（`OA_TOTAL_WINDOW` 在 `:4941`、
+  `nameOfficeAceBuckets` 在 `:4951`）。原因是 magpie 按名字对窗口做键、全账号
+  那条横幅又是把一个名字跨账号加起来——名字里带金额，两个账号看起来就像两个不同
+  的窗口。现在名字是固定的，金额放在 `display` 里，本 fork 的 `balance` 就在它
+  旁边。同名的桶（每一天的 `每日签到有礼`、同一个套餐的两个月）按北京到期日区分
+  （`· YYYY-MM-DD 到期`），再按厂商列表里的次序加 `#2`、`#3`。
   - **余额为 0 不带**，与 raccoon 一样。`Allowance.Left` 取的是该模型各窗口
     balance 的**最小**值，而 `allowanceOf` 把 balance 0 读成
     `used = max(used, 100)`——一个已经归零的总积分窗口既会把账号的 `Left`
@@ -1535,7 +1653,7 @@ magpie 把选项的 label 截到 60 字符、description 截到 300（`host.js` 
   排三个 provider 是路由的事，不是窗口字段的事：Smart 的第一个比较键是
   `Seat.Soon`，而 `Allowance.Renewal` 在 `runsOutAt` 早于续期时会拿它顶替，
   两个窗口本来就都写了 `runsOutAt`。
-  验证：`node --test packages/codearts/index.test.mjs`（216 条：总积分带余额、
+  验证：`node --test packages/codearts/index.test.mjs`（244 条：总积分带余额、
   用尽时不带、以及 OfficeAce 全部过期时仍保留 `used: 100` 且不带余额）。
 - **`trae` 的客户端把会话写两遍**：Trae CN 的客户端把会话 id 同时写进
   `session_id` 与 `conversation_id`，并用 `access_type`（恒为 `0`）说明请求
